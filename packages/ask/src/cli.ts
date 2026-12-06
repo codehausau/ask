@@ -20,6 +20,7 @@ import {
   createClient,
   isInsecureHttpEndpoint,
   isLoopbackEndpoint,
+  DEFAULT_BASE_URL,
   DEFAULT_MODEL,
   DEFAULT_SYSTEM,
   type TokenField,
@@ -42,10 +43,18 @@ import {
   describeSettings,
   flagLayer,
   globalConfigDir,
+  loadModelSelection,
   loadSettings,
+  modelChoices,
+  resolveModel,
+  retargetedKeyHint,
+  saveModelSelection,
+  selectedModel,
+  selectModel,
   trustProject,
   untrustProject,
   type LoadedSettings,
+  type ModelRoute,
 } from "./config.ts";
 import { legacyEnvNotice } from "./env.ts";
 import { loadInstructions, renderInstructions, type InstructionFile } from "./instructions.ts";
@@ -85,8 +94,7 @@ import {
   listSessions,
   resolveSessionName,
   commitThread, emptySession, readThread, scopedPath, sessionBackupPath,
-  buildCompactionPrompt,
-  COMPACT_SYSTEM,
+  buildCompactionRequest,
   DEFAULT_SESSION_MAX_TOKENS,
   DEFAULT_SESSION_TTL_MS,
   estimateTokens,
@@ -138,6 +146,7 @@ Sessions
   ask /session           show the current thread, no API call
   ask /sessions          list the threads for this repository
   ask /switch [name]     list threads, or switch to a name (creating it if new)
+  ask /model [name]      list models, or select a model for this project
   ask /write '<prompt>'  edit the single attached file (alias of --write)
   ask /diff '<prompt>'   preview that edit without writing (alias of --diff)
   ask /create <path> '<prompt>'
@@ -163,7 +172,7 @@ Examples
   ask --show-context '@src' 'summarise'        # list attachments, no API call
 
 Options
-  -m, --model <name>        model id (env ASK_MODEL, default ${DEFAULT_MODEL})
+  -m, --model <name>        model id or provider/model (env ASK_MODEL, default ${DEFAULT_MODEL})
   -s, --system <text>       system prompt (env ASK_SYSTEM)
       --system-file <path>  read the system prompt from a file
       --base-url <url>      OpenAI-compatible endpoint (env OPENAI_BASE_URL)
@@ -206,7 +215,7 @@ Options
       --session-max-tokens <n>
                             prune oldest turns past this budget (default ${DEFAULT_SESSION_MAX_TOKENS})
       --show-context        print what would be attached, then exit
-      --dry-run             print the request JSON, then exit
+      --dry-run             print request JSON (stdout) and destination (stderr)
       --json                print the result as JSON
   -q, --quiet               no stderr footer
   -V, --version             print the version
@@ -265,18 +274,30 @@ function checkEndpoint(baseURL: string | undefined, allowInsecureHttp: boolean):
 }
 
 /** Say where a key can go, and what is no longer read, so a missing key is not a dead end. */
-async function missingKeyError(loaded: LoadedSettings): Promise<ConfigError> {
+async function missingKeyError(loaded: LoadedSettings, route: ModelRoute): Promise<ConfigError> {
+  if (route.retargeted) return new ConfigError(retargetedKeyHint(route));
+  const keySetting = route.apiKeySetting;
   // .env files that earlier versions read: the working directory and install location.
   const legacy = await legacyEnvNotice([
     path.join(process.cwd(), ".env"), path.resolve(HERE, "..", "..", ".env"), path.resolve(HERE, "..", ".env"),
   ]);
-  const pairing = loaded.notes.filter((note) => note.includes("endpoint.apiKey"));
+  const pairing = loaded.notes.filter((note) => note.includes(`${keySetting} `));
+  const exportHint = keySetting === "endpoint.apiKey" ? "export OPENAI_API_KEY, " : "";
   return new ConfigError(
-    "no API key: export OPENAI_API_KEY, set endpoint.apiKey in " +
+    `no API key: ${exportHint}set ${keySetting} in ` +
       `${terminalField(path.join(globalConfigDir(), "ask.json"))}, or pass --api-key` +
       pairing.map((note) => `\n${note}`).join("") + (legacy ? `\n${legacy}` : "") +
       "\nRun ask --show-config to see where each setting comes from.",
   );
+}
+
+function printDryRunDestination(route: ModelRoute): void {
+  let destination = "(invalid endpoint URL)";
+  try {
+    const url = new URL(route.endpoint.url ?? DEFAULT_BASE_URL);
+    if (url.protocol === "http:" || url.protocol === "https:") destination = `${url.origin}${url.pathname}`;
+  } catch { /* never echo an unparseable URL that might contain credentials */ }
+  process.stderr.write(`-- destination: ${terminalField(destination)} (provider: ${terminalField(route.provider ?? "legacy endpoint")})\n`);
 }
 
 function numberOption(raw: string | undefined, name: string): number | undefined {
@@ -622,7 +643,8 @@ async function main(argv: string[]): Promise<number> {
   // A leading /verb maps onto the flag of the same name. A few take a value,
   // which is the next positional: `ask /switch docs`.
   const firstPositional = positionals[0] === "/switch" && positionals.length === 1 ? "/sessions" : positionals[0];
-  if (firstPositional !== undefined && firstPositional in VERBS) {
+  const modelCommand = firstPositional === "/model";
+  if (!modelCommand && firstPositional !== undefined && firstPositional in VERBS) {
     const target = VERBS[firstPositional]!;
     const expects = VERBS_WITH_VALUE.get(firstPositional);
     if (expects) {
@@ -674,6 +696,7 @@ async function main(argv: string[]): Promise<number> {
       const trusted = await trustProject(process.cwd());
       process.stdout.write([
         `Trusted ${terminalField(trusted.root)}:`, ...trusted.files.map((file) => `  ${terminalField(file)}`),
+        ...(trusted.rebuilt ? ["Rebuilt the corrupt trust store; other projects must be trusted again."] : []),
         ...(trusted.unlocks.length ? ["Now allowed:", ...trusted.unlocks.map((item) => `  ${terminalField(item)}`)] : []),
         "A change to these files needs ask /trust again.", "",
       ].join("\n"));
@@ -705,13 +728,36 @@ async function main(argv: string[]): Promise<number> {
     if (error instanceof ConfigFileError) throw new ConfigError(error.message);
     throw error;
   }
+  if (modelCommand) {
+    if (positionals.length > 2) throw new UsageError("usage: ask /model [name]");
+    const name = positionals[1];
+    if (name !== undefined) {
+      const selection = selectModel(loaded, name);
+      const route = resolveModel(selection);
+      await saveModelSelection(selection);
+      process.stdout.write(`Selected ${terminalField(name)} (${terminalField(route.label)}) for this project.\n`);
+      if (process.env["ASK_MODEL"]) status.note("-- ASK_MODEL still overrides the saved selection on launch.");
+    } else {
+      const observed = await loadModelSelection(loaded, process.env, true);
+      const current = observed.modelSelectionError ? undefined : selectedModel(observed);
+      if (observed.modelSelectionError) status.note(`-- ${observed.modelSelectionError}`);
+      for (const note of observed.notes.slice(loaded.notes.length)) status.note(`-- ${note}`);
+      const rows = modelChoices(loaded, current).map(({ id, label }) =>
+        `  ${id === current ? "*" : " "} ${terminalField(id)}${label === id ? "" : `  ${terminalField(label)}`}`);
+      process.stdout.write(["Available models (* current):", ...(rows.length ? rows : ["  No models listed. Use /model <name> to select an exact ID."]), ""].join("\n"));
+    }
+    return 0;
+  }
+  if (!bool("check-config")) loaded = await loadModelSelection(loaded, process.env, true);
   if (bool("show-config") || bool("check-config")) {
+    if (bool("check-config")) resolveModel(loaded);
     process.stdout.write(`${describeSettings(loaded)}\n`);
     return 0;
   }
   for (const note of loaded.notes) {
-    // A refused file can hold credentials someone else edited: never silenced.
-    if (!bool("quiet") || note.startsWith("not reading")) status.note(`-- ${note}`);
+    // Keep diagnostics that affect trust or request routing visible under --quiet.
+    if (!bool("quiet") || note.startsWith("not reading") || note.includes("run ask /trust again to authorize") ||
+        note.startsWith("using saved model selection from ")) status.note(`-- ${note}`);
   }
   const settings = loaded.settings;
   // Personal instructions are defaults; repository-selected prompt content
@@ -797,6 +843,14 @@ async function main(argv: string[]): Promise<number> {
     throw new UsageError("/clear cannot be combined with /new, /reset or /compact");
   }
 
+  const hasTurnInput = Boolean(turnRefs.length || question || stdinText);
+  // Refuse an unusable route before a combined thread command can change history.
+  if (loaded.modelSelectionError && hasTurnInput &&
+      (bool("clear") || bool("new") || bool("reset") || switchTo !== undefined) &&
+      !bool("list-sessions") && !bool("show-session") && !bool("show-context")) {
+    throw new ConfigFileError(loaded.modelSelectionError);
+  }
+
   if (switchTo !== undefined) {
     if (!isValidSessionName(switchTo)) {
       throw new UsageError(
@@ -818,6 +872,7 @@ async function main(argv: string[]): Promise<number> {
   const ttl = flag("session") !== undefined ? 0 : sessionTtlMs();
 
   if (bool("list-sessions")) {
+    if (loaded.modelSelectionError) status.note(`-- ${loaded.modelSelectionError}`);
     await printSessions(scope, sessionName, colour);
     return 0;
   }
@@ -879,29 +934,30 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
 
-    const compactBaseURL = settings.endpoint.url;
-    const compactRequest = buildRequest({
-      prompt: buildCompactionPrompt(existing),
-      model: settings.model ?? DEFAULT_MODEL,
-      system: COMPACT_SYSTEM,
-      maxTokens: settings.maxTokens ?? 800,
+    const route = resolveModel(loaded);
+    const { model, endpoint } = route;
+    const compactBaseURL = endpoint.url;
+    const compactRequest = buildCompactionRequest(existing, {
+      model,
+      maxTokens: settings.maxTokens,
       temperature: settings.temperature,
       tokenField: tokenFieldOption(flag("token-field")),
       baseURL: compactBaseURL,
     });
 
     if (bool("dry-run")) {
+      printDryRunDestination(route);
       printJson(compactRequest);
       return 0;
     }
 
     checkEndpoint(compactBaseURL, bool("allow-insecure-http"));
-    if (!settings.endpoint.apiKey && !isLoopbackEndpoint(compactBaseURL)) throw await missingKeyError(loaded);
+    if (!endpoint.apiKey && !isLoopbackEndpoint(compactBaseURL)) throw await missingKeyError(loaded, route);
 
     const before = sessionTokens(existing);
     const compactClient = createClient({
-      apiKey: settings.endpoint.apiKey, baseURL: compactBaseURL,
-      organization: settings.endpoint.organization, project: settings.endpoint.project, timeoutMs,
+      apiKey: endpoint.apiKey, baseURL: compactBaseURL,
+      organization: endpoint.organization, project: endpoint.project, timeoutMs,
     });
     const compactSpinner = startSpinner({
       label: `compacting ${existing.turns.length} turn(s)`,
@@ -919,7 +975,7 @@ async function main(argv: string[]): Promise<number> {
 
     // Compaction is lossy, so keep the previous thread recoverable.
     const backup = sessionBackupPath(sessionKey);
-    const compacted = applyCompaction(existing, summary.text);
+    const compacted = applyCompaction(existing, summary.text, new Date(), summary.usage);
     await commitThread(sessionKey, compacted, revision, "compact");
 
     const after = sessionTokens(compacted);
@@ -944,7 +1000,7 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
 
-  if (turnRefs.length === 0 && !question && !stdinText) {
+  if (!hasTurnInput) {
     // Thread-management verbs on their own are complete commands.
     if (bool("new") || bool("clear") || bool("reset") || switchTo !== undefined) return 0;
     throw new UsageError("nothing to ask: give a prompt, an @path, or pipe stdin");
@@ -1114,10 +1170,12 @@ async function main(argv: string[]): Promise<number> {
     }
   }
 
-  const baseURL = settings.endpoint.url;
+  const route = resolveModel(loaded);
+  const { model, label, endpoint } = route;
+  const baseURL = endpoint.url;
   const request = buildRequest({
     prompt,
-    model: settings.model ?? DEFAULT_MODEL,
+    model,
     system: systemWithSkills,
     history: sessionMessages(history),
     maxTokens: settings.maxTokens,
@@ -1127,23 +1185,24 @@ async function main(argv: string[]): Promise<number> {
   });
 
   if (bool("dry-run")) {
+    printDryRunDestination(route);
     printJson(request);
     return 0;
   }
 
   checkEndpoint(baseURL, bool("allow-insecure-http"));
 
-  const apiKey = settings.endpoint.apiKey;
-  if (!apiKey && !isLoopbackEndpoint(baseURL)) throw await missingKeyError(loaded);
+  const apiKey = endpoint.apiKey;
+  if (!apiKey && !isLoopbackEndpoint(baseURL)) throw await missingKeyError(loaded, route);
 
   const client = createClient({
-    apiKey, baseURL, organization: settings.endpoint.organization, project: settings.endpoint.project, timeoutMs,
+    apiKey, baseURL, organization: endpoint.organization, project: endpoint.project, timeoutMs,
   });
 
   // A local model can take a while; show progress, but only for a human at a
   // terminal, and always erase the line afterwards.
   const spinner = startSpinner({
-    label: `asking ${request.model}`,
+    label: `asking ${label}`,
     stream: process.stderr,
     style: colour.dim,
     mode: spinnerMode,
@@ -1424,7 +1483,7 @@ try {
   const fail = (line: string): void => void process.stderr.write(`${palette.red(sanitizeForTerminal(line))}\n`);
   const hint = (line: string): void => void process.stderr.write(`${palette.dim(terminalField(line))}\n`);
 
-  if (error instanceof ConfigError || error instanceof WriteSafetyError) {
+  if (error instanceof ConfigError || error instanceof ConfigFileError || error instanceof WriteSafetyError) {
     fail(`ask: ${error.message}`);
     process.exitCode = 2;
   } else if (error instanceof SkillResolutionError) {

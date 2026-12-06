@@ -1,6 +1,7 @@
 import type { TuiChat } from "./chat.ts";
 import type { ManagerMode } from "./completion.ts";
 import { terminalField } from "@codehaus-au/ask/internal/terminal";
+import { TEMPORARY_RESET_TARGET } from "./picker.ts";
 
 export const TUI_HELP = `Chat: mention @files or @folders anywhere; quote paths with spaces.
 Typed mentions must name an existing path or glob; use the @ menu to search. Type \\@ for a literal @.
@@ -14,8 +15,12 @@ Transient failures may retry the same request up to twice, without model-driven 
 /unskill [name]  choose/remove an active skill (instructions only; no scripts)
 /copy  copy the last answer (Markdown) to your terminal clipboard
 /theme [name]  choose a theme; it is saved as your default in tui.json
+/model [name]  browse models or switch by ID for this run
 /switch  choose a saved thread    /switch <name>  save or resume by name    /sessions  list threads
+/session  show details for the current thread
+/compact  summarize model history and keep the full transcript visible
 /clear  clear conversation and pending edits; keep attachments and skills
+/reset  choose a thread to permanently delete    /reset <name>  delete that exact thread
 /new [name]  create an empty saved thread    /rename <new-name>  rename this saved thread
 /help    /quit
 Enter selects an open mention, otherwise sends · Shift+Enter inserts a newline
@@ -27,10 +32,14 @@ Tab also selects a mention · Esc closes picker · Shift+drag uses native termin
 PageUp/PageDown scroll. Up/Down recall your prompts. Unnamed chats are temporary.
 Updates only: use the existing ask /create command for new files.`;
 
-/** Local command dispatch never initiates a model request. */
 /** Whitespace-separated paths; quote a path containing spaces. */
 export function commandPaths(text: string): string[] {
   return [...text.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((match) => match[1] ?? match[2] ?? match[3]!);
+}
+
+export function threadContextSummary(chat: TuiChat): string {
+  const names = (paths: readonly string[]) => paths.map(terminalField).join(", ") || "none";
+  return `Attachments: ${names(chat.attachmentPaths)}\nExcluded: ${names(chat.excludedFilePaths)}\nSkills: ${names(chat.activeSkillNames)}`;
 }
 
 export async function dispatchCommand(text: string, chat: TuiChat, actions: {
@@ -39,16 +48,28 @@ export async function dispatchCommand(text: string, chat: TuiChat, actions: {
   rejected(paths: readonly string[]): void;
   applied(paths: readonly string[]): void;
   restored?(): void;
-}): Promise<"handled" | "return" | "prompt"> {
+  compacting?(): void;
+  compacted(summary: string): void;
+  modelChanged?(label: string): void;
+}, resetRevision?: string): Promise<"handled" | "return" | "prompt"> {
   if (text === "/quit" || text === "/exit") { actions.quit(); return "return"; }
   if (text === "/help") actions.addText(TUI_HELP);
+  else if (text === "/session") actions.addText(chat.sessionReport());
+  else if (text === "/compact") actions.compacted((await chat.compactThread(actions.compacting)).answer);
   else if (text === "/sessions") actions.addText(await chat.threads());
+  else if (text === "/model") actions.openManager("model");
+  else if (/^\/model\s/.test(text)) {
+    const id = text.slice(6).trim();
+    const label = await chat.switchModel(id);
+    actions.modelChanged?.(label);
+    actions.addText(`Model: ${terminalField(id)} (this run).`);
+  }
   else if (text === "/switch") actions.openManager("switch");
   else if (/^\/switch(?:\s|$)/.test(text)) {
     await chat.switchThread(text.slice(7).trim());
     actions.clear();
     actions.restored?.();
-    actions.addText(`Thread: ${terminalField(chat.threadName!)}\nAttachments: ${chat.attachmentPaths.map(terminalField).join(", ") || "none"}\nExcluded: ${chat.excludedFilePaths.map(terminalField).join(", ") || "none"}\nSkills: ${chat.activeSkillNames.map(terminalField).join(", ") || "none"}`);
+    actions.addText(`Thread: ${terminalField(chat.threadName!)}\n${threadContextSummary(chat)}`);
   }
   else if (/^\/rename(?:\s|$)/.test(text)) {
     const name = text.slice(7).trim();
@@ -59,6 +80,16 @@ export async function dispatchCommand(text: string, chat: TuiChat, actions: {
   else if (text === "/clear") {
     await chat.clearConversation(); actions.clear();
     actions.addText("Conversation, transcript and pending edits cleared; attachments and skills kept.");
+  }
+  else if (text === "/reset") actions.openManager("reset");
+  else if (/^\/reset\s/.test(text)) {
+    const target = text.slice(7).trim();
+    const name = target === TEMPORARY_RESET_TARGET ? null : target;
+    const { current, startError } = await chat.resetThread(name, resetRevision);
+    if (current) actions.clear();
+    actions.addText(name === null ? "Temporary chat discarded. The new chat is temporary." : `Deleted thread: ${terminalField(name)}.`);
+    if (startError) actions.addText(`Could not save a new thread: ${terminalField(startError)}. The new chat is temporary.`, "#fcd34d");
+    else if (current && name !== null) actions.addText(`Created thread: ${terminalField(chat.threadName!)}.`);
   }
   else if (/^\/new(?:\s|$)/.test(text)) {
     await chat.newThread(text.slice(4).trim() || undefined);

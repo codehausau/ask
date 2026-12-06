@@ -11,8 +11,12 @@ export const SLASH_COMMANDS = [
   { value: "/reject", description: "Discard pending edits (all, or name files)" },
   { value: "/copy", description: "Copy the last answer to the clipboard as Markdown" },
   { value: "/theme", description: "Choose a color theme (saved as your default)" },
+  { value: "/model", description: "Choose a model for this run" },
   { value: "/clear", description: "Clear conversation and pending edits; keep attachments and skills" },
+  { value: "/reset", description: "Permanently delete a saved thread and its history" },
   { value: "/new", description: "Create an empty saved thread (optional name)" },
+  { value: "/session", description: "Show details for the current thread" },
+  { value: "/compact", description: "Summarize model history without clearing the transcript" },
   { value: "/sessions", description: "List saved threads for this project" },
   { value: "/switch", description: "Choose a saved thread or enter a new name" },
   { value: "/rename", description: "Rename this saved thread" },
@@ -21,12 +25,17 @@ export const SLASH_COMMANDS = [
   { value: "/exit", description: "Exit the TUI (alias of /quit)" },
 ] as const;
 
-export type PopupKind = "mention" | "command" | "skill" | "attach" | "detach" | "unskill" | "restore" | "open-skills" | "open-files" | "theme" | "thread";
+// Parentheses cannot occur in saved thread names.
+export const TEMPORARY_RESET_TARGET = "(temporary)";
+
+export type PopupKind = "mention" | "command" | "skill" | "attach" | "detach" | "unskill" | "restore" | "open-skills" | "open-files" | "theme" | "model" | "thread";
 export interface PopupItem {
   readonly kind: PopupKind;
   readonly value: string;
   readonly label: string;
   readonly description: string;
+  /** Present for saved thread rows, not temporary chats or typed names. */
+  readonly revision?: string;
 }
 
 /** Dot path components require an explicit dot-prefixed search component.

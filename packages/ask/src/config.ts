@@ -24,11 +24,12 @@
 // secret in the environment into a request). Trust is recorded with a hash of
 // the files, so a changed file needs trusting again.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { mkdir, open, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { DEFAULT_BASE_URL, DEFAULT_MODEL } from "./chat.ts";
 import { gitRoot } from "./git.ts";
 import { stateDir } from "./session.ts";
 import { terminalField } from "./terminal.ts";
@@ -43,6 +44,19 @@ export interface EndpointSettings {
   readonly project?: string;
 }
 
+export interface ProviderModelSettings {
+  readonly name?: string;
+  readonly modelID?: string;
+  readonly limit?: { readonly context?: number };
+  readonly disabled?: boolean;
+}
+
+export interface ProviderSettings {
+  readonly name?: string;
+  readonly settings?: { readonly baseURL?: string; readonly apiKey?: string };
+  readonly models?: Readonly<Record<string, ProviderModelSettings>>;
+}
+
 export type UpdateView = "search-replace" | "diff";
 
 export interface Settings {
@@ -55,6 +69,7 @@ export interface Settings {
   /** Instruction files or globs, resolved to absolute paths. */
   readonly instructions?: readonly string[];
   readonly endpoint: EndpointSettings;
+  readonly providers: Readonly<Record<string, ProviderSettings>>;
   readonly cli: {
     readonly sessionMaxTokens?: number;
     /** Idle minutes before a thread starts fresh; 0 never expires. */
@@ -66,12 +81,28 @@ export interface Settings {
 }
 
 export type Kind = "string" | "stringArray" | "boolean" | "positiveInteger" | "nonNegativeNumber" | "timeout" | "temperature" | "spinner" | "updateView";
-export interface Shape { readonly [key: string]: Kind | Shape }
+export interface MapShape { readonly entry: Shape; readonly keyPattern: string }
+export interface Shape { readonly [key: string]: Kind | Shape | MapShape }
+
+export function isMapShape(shape: Shape | MapShape): shape is MapShape {
+  return typeof shape["keyPattern"] === "string" && typeof shape["entry"] === "object";
+}
 
 const ENDPOINT: Shape = { url: "string", apiKey: "string", organization: "string", project: "string" };
+const PROVIDER_CONNECTION: Shape = { baseURL: "string", baseUrl: "string", apiKey: "string" };
+const PROVIDERS: MapShape = {
+  keyPattern: "^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_-]+$",
+  entry: {
+    name: "string", settings: PROVIDER_CONNECTION,
+    models: {
+      keyPattern: "^(?!(?:__proto__|constructor|prototype)$)\\S+$",
+      entry: { name: "string", modelID: "string", limit: { context: "positiveInteger" }, disabled: "boolean" },
+    },
+  },
+};
 const COMMON: Shape = {
   model: "string", system: "string", temperature: "temperature", maxTokens: "positiveInteger",
-  timeout: "timeout", instructions: "stringArray", endpoint: ENDPOINT,
+  timeout: "timeout", instructions: "stringArray", endpoint: ENDPOINT, providers: PROVIDERS,
 };
 const CLI: Shape = { sessionMaxTokens: "positiveInteger", sessionTtlMinutes: "nonNegativeNumber", next: "boolean", spinner: "spinner" };
 const TUI: Shape = { theme: "string", contextWindow: "positiveInteger", mouse: "boolean", updateView: "updateView" };
@@ -101,7 +132,7 @@ export const NAMED_VARIABLES: readonly { readonly name: string; readonly path: r
 ];
 
 /** Settings an untrusted project layer may not set: where requests go, and with what key. */
-const RESTRICTED = new Set(["endpoint"]);
+const RESTRICTED = new Set(["endpoint", "providers"]);
 
 type Plain = Record<string, unknown>;
 const isPlain = (value: unknown): value is Plain =>
@@ -203,18 +234,26 @@ function checkValue(kind: Kind, value: unknown, where: string): unknown {
 }
 
 /** Validate against a shape. Unknown keys are reported and dropped; wrong types throw. */
-function validate(value: unknown, shape: Shape, where: string, notes: string[], prefix = ""): Plain {
-  if (!isPlain(value)) throw new ConfigFileError(`${where}${prefix ? ` ${prefix}` : ""} must be a JSON object`);
+function validate(value: unknown, shape: Shape | MapShape, where: string, notes: string[], prefix = ""): Plain {
+  if (!isPlain(value)) throw new ConfigFileError(`${where}${prefix ? ` ${terminalField(prefix)}` : ""} must be a JSON object`);
   const out: Plain = {};
+  const map = isMapShape(shape) ? shape : undefined;
+  const pattern = map && new RegExp(map.keyPattern);
   for (const [key, raw] of Object.entries(value)) {
     const name = prefix ? `${prefix}.${key}` : key;
     if (key === "$schema" && !prefix) continue;
-    const kind = Object.hasOwn(shape, key) ? shape[key] : undefined;
+    if (pattern && !pattern.test(key)) throw new ConfigFileError(`${where}: invalid ID in ${terminalField(name)}`);
+    const kind = map ? map.entry : Object.hasOwn(shape, key) ? (shape as Shape)[key] : undefined;
     if (kind === undefined) { notes.push(`${where}: unknown setting ${terminalField(name)} (ignored)`); continue; }
     if (raw === null) { out[key] = null; continue; }
     out[key] = typeof kind === "string"
-      ? checkValue(kind, raw, `${where}: ${name}`)
+      ? checkValue(kind, raw, `${where}: ${terminalField(name)}`)
       : validate(raw, kind, where, notes, name);
+  }
+  // Accept both spellings, but merge and pair credentials against one key.
+  if (shape === PROVIDER_CONNECTION && Object.hasOwn(out, "baseUrl")) {
+    if (!Object.hasOwn(out, "baseURL")) out["baseURL"] = out["baseUrl"];
+    delete out["baseUrl"];
   }
   return out;
 }
@@ -297,13 +336,16 @@ function unsafeReason(info: Stats): string | null {
   return null;
 }
 
-async function readConfigFile(file: string): Promise<{ refused: string } | { text: string; mode: number }> {
+async function readConfigFile(file: string, noFollow = false, check = unsafeReason): Promise<{ refused: string } | { text: string; mode: number }> {
   // Check and read the same opened file. Non-blocking open lets us reject FIFOs.
   try {
-    const handle = await open(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const before = noFollow && !constants.O_NOFOLLOW ? await lstat(file) : undefined;
+    if (before?.isSymbolicLink()) return { refused: "symbolic links are not allowed" };
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (noFollow ? constants.O_NOFOLLOW ?? 0 : 0));
     try {
       const info = await handle.stat();
-      const refused = unsafeReason(info);
+      if (before && (before.dev !== info.dev || before.ino !== info.ino)) return { refused: "file changed while opening" };
+      const refused = check(info);
       if (refused) return { refused };
       return { text: await handle.readFile("utf8"), mode: info.mode & 0o777 };
     } finally {
@@ -504,18 +546,67 @@ export async function saveGlobalSetting(
 // ---------------------------------------------------------------------------
 // Trust
 
-interface TrustStore { version: 1; projects: Record<string, { hash: string; files: string[] }> }
+const PROVIDER_TRUST_VERSION = 1;
+interface TrustStore { version: 1; projects: Record<string, { hash: string; files: string[]; providerTrustVersion?: number }> }
+class InvalidTrustStoreError extends ConfigFileError {}
 
-export function trustFile(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(stateDir(env), "trust.json");
+/** State that can select a request destination must not depend on the working directory. */
+function routingStateDir(env: NodeJS.ProcessEnv, purpose: string): string {
+  const variable = env["ASK_STATE_DIR"] ? "ASK_STATE_DIR" : "XDG_STATE_HOME";
+  const root = env[variable];
+  if (root && !path.isAbsolute(root)) throw new ConfigFileError(`${variable} must be absolute to ${purpose}`);
+  return stateDir(env);
 }
 
-async function readTrust(env: NodeJS.ProcessEnv): Promise<TrustStore> {
+export function trustFile(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(routingStateDir(env, "use project trust"), "trust.json");
+}
+
+function unsafeTrustOwnership(info: Stats): string | null {
+  if (process.platform === "win32") return null;
+  const uid = process.getuid?.();
+  if (uid !== undefined && info.uid !== uid) return "owned by another user; use a state location you own";
+  return info.mode & 0o022 ? "writable by group or other users; remove those write permissions (chmod go-w)" : null;
+}
+
+async function checkTrustDirectory(file: string): Promise<void> {
+  const info = await lstat(path.dirname(file));
+  const reason = info.isDirectory() ? unsafeTrustOwnership(info) : "state directory is not a real directory; set ASK_STATE_DIR to the real, absolute directory";
+  if (reason) throw new ConfigFileError(`unsafe project trust state directory: ${reason}`);
+}
+
+async function readTrust(env: NodeJS.ProcessEnv, notes?: string[]): Promise<TrustStore> {
+  const empty: TrustStore = { version: 1, projects: {} };
+  let file: string | undefined;
   try {
-    const parsed = JSON.parse(await readFile(trustFile(env), "utf8")) as TrustStore;
-    if (parsed.version === 1 && isPlain(parsed.projects)) return parsed;
-  } catch { /* missing or unreadable: nothing is trusted */ }
-  return { version: 1, projects: {} };
+    file = trustFile(env);
+    await checkTrustDirectory(file);
+    const contents = await readConfigFile(file, true, (info) => info.isFile() ? unsafeTrustOwnership(info) : "not a regular file");
+    if ("refused" in contents) throw new ConfigFileError(contents.refused);
+    let parsed: unknown;
+    try { parsed = JSON.parse(contents.text); } catch { throw new InvalidTrustStoreError("invalid JSON"); }
+    if (isPlain(parsed) && typeof parsed["version"] === "number" && parsed["version"] !== 1) {
+      throw new ConfigFileError("unsupported trust store version");
+    }
+    if (isPlain(parsed) && parsed["version"] === 1 && isPlain(parsed["projects"]) &&
+        Object.values(parsed["projects"]).every((record) => isPlain(record) && typeof record["hash"] === "string" &&
+          Array.isArray(record["files"]) && record["files"].every((item) => typeof item === "string"))) {
+      return parsed as unknown as TrustStore;
+    }
+    throw new InvalidTrustStoreError("invalid trust record format");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return empty;
+    const reason = error instanceof ConfigFileError ? error.message
+      : code === "ELOOP" ? "symbolic links are not allowed" : `cannot read trust records${code ? ` (${code})` : ""}`;
+    const message = `not reading ${file ? terminalField(file) : "project trust records"}: ${reason}`;
+    if (!notes) {
+      if (error instanceof InvalidTrustStoreError) throw new InvalidTrustStoreError(`${message}. Run ask /trust to rebuild it, or move it aside.`);
+      throw new ConfigFileError(`${message}${file ? ". Fix the state location or move the unsafe trust.json aside, then run ask /trust again." : ""}`);
+    }
+    notes.push(message);
+    return empty;
+  }
 }
 
 /** Hash of every project config file's path and contents. */
@@ -530,6 +621,7 @@ export interface TrustResult {
   readonly files: readonly string[];
   /** Restricted settings those files set, which trust now allows. */
   readonly unlocks: readonly string[];
+  readonly rebuilt?: true;
 }
 
 /** Record the project's current config files as trusted. */
@@ -544,10 +636,18 @@ export async function trustProject(cwd: string, env: NodeJS.ProcessEnv = process
     const [layer] = await readDirectory(path.dirname(file), [name], notes);
     if (layer) restrict(layer.data, path.relative(root, file), unlocks);
   }
-  const store = await readTrust(env);
-  store.projects[root] = { hash: await hashFiles(root, files), files: files.map((file) => path.relative(root, file)) };
+  let rebuilt = false;
+  const store = await readTrust(env).catch((error: unknown): TrustStore => {
+    if (!(error instanceof InvalidTrustStoreError)) throw error;
+    rebuilt = true;
+    return { version: 1, projects: {} };
+  });
+  store.projects[root] = {
+    hash: await hashFiles(root, files), files: files.map((file) => path.relative(root, file)),
+    providerTrustVersion: PROVIDER_TRUST_VERSION,
+  };
   await writeTrust(store, env);
-  return { root, files, unlocks: unlocks.map((note) => note.replace(/ \(.*\)$/, "")) };
+  return { root, files, unlocks: unlocks.map((note) => note.replace(/ \(.*\)$/, "")), ...(rebuilt ? { rebuilt: true as const } : {}) };
 }
 
 export async function untrustProject(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
@@ -562,9 +662,12 @@ export async function untrustProject(cwd: string, env: NodeJS.ProcessEnv = proce
 async function writeTrust(store: TrustStore, env: NodeJS.ProcessEnv): Promise<void> {
   const file = trustFile(env);
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = `${file}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(store, null, 2)}\n`, { mode: 0o600 });
-  await rename(temporary, file);
+  await checkTrustDirectory(file);
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify(store, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    await rename(temporary, file);
+  } finally { await rm(temporary, { force: true }); }
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +678,8 @@ export interface LayerInfo {
   readonly files: readonly string[];
   /** Project layers only: whether `ask /trust` covers the current files. */
   readonly trusted?: boolean;
+  /** Old project trust records don't authorize provider changes. */
+  readonly providersTrusted?: boolean;
 }
 
 /** One instruction file or glob, with where it came from. */
@@ -598,7 +703,12 @@ export interface LoadedSettings {
   readonly layers: readonly LayerInfo[];
   /** Ignored settings, refused files, unknown keys and the like. */
   readonly notes: readonly string[];
+  /** Legacy destination before applying an explicit --base-url. */
+  readonly legacyBaseURLBeforeFlags?: string;
   readonly projectRoot: string;
+  readonly hasGitRoot?: boolean;
+  /** Inspection can report an unusable pin without allowing a request to fall back. */
+  readonly modelSelectionError?: string;
   /** Instruction files in precedence order (lowest first), not yet read. */
   readonly instructions: readonly InstructionEntry[];
   /** Config directories, lowest precedence first (global, custom, project .ask/),
@@ -666,10 +776,10 @@ export function flagLayer(entries: readonly (readonly [string, string | undefine
 }
 
 function kindAt(segments: readonly string[]): Kind {
-  let shape: Kind | Shape = ALL;
+  let shape: Kind | Shape | MapShape = ALL;
   const invalid = () => new ConfigFileError(`Unknown setting path: ${terminalField(segments.join("."))}`);
   for (const segment of segments) {
-    if (typeof shape === "string" || !Object.hasOwn(shape, segment)) throw invalid();
+    if (typeof shape === "string" || isMapShape(shape) || !Object.hasOwn(shape, segment)) throw invalid();
     shape = shape[segment]!;
   }
   if (typeof shape !== "string") throw invalid();
@@ -687,12 +797,16 @@ function setPath(target: Plain, segments: readonly string[], value: unknown): vo
 
 /** Hybrid merge: objects by key, scalars replaced, arrays joined without duplicates, null removes. */
 function merge(target: Plain, layer: Plain, label: string, sources: Map<string, string>, prefix = ""): void {
+  const removeSources = (value: unknown, name: string) => {
+    if (isPlain(value)) for (const [key, item] of Object.entries(value)) removeSources(item, `${name}.${key}`);
+    else sources.delete(name);
+  };
   for (const [key, value] of Object.entries(layer)) {
     if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     const name = prefix ? `${prefix}.${key}` : key;
     if (value === null) {
+      removeSources(target[key], name);
       delete target[key];
-      for (const source of [...sources.keys()]) if (source === name || source.startsWith(`${name}.`)) sources.delete(source);
     } else if (isPlain(value)) {
       if (!isPlain(target[key])) target[key] = {};
       merge(target[key] as Plain, value, label, sources, name);
@@ -715,17 +829,204 @@ function merge(target: Plain, layer: Plain, label: string, sources: Map<string, 
 function pairEndpoint(target: Plain, layer: Plain, label: string, sources: Map<string, string>, notes: string[]): void {
   const next = isPlain(layer["endpoint"]) ? layer["endpoint"] : null;
   const current = isPlain(target["endpoint"]) ? target["endpoint"] : null;
-  if (!next || !Object.hasOwn(next, "url") || !current) return;
-  // null removes the URL, returning to the SDK's default destination. That is
-  // still an endpoint change and must not carry another provider's credentials.
-  const destination = (url: unknown) => url ?? "https://api.openai.com/v1";
-  if (destination(next["url"]) === destination(current["url"])) return;
-  for (const key of ["apiKey", "organization", "project"]) {
-    if (next[key] !== undefined || current[key] === undefined) continue;
-    notes.push(`${label} changes endpoint.url, so endpoint.${key} from ${sources.get(`endpoint.${key}`)} is not used; set endpoint.${key} in the same place`);
-    delete current[key];
-    sources.delete(`endpoint.${key}`);
+  const pair = (next: unknown, current: unknown, prefix: string, urlKey: string, keys: string[], fallback?: string) => {
+    if (!isPlain(next) || !isPlain(current) || !Object.hasOwn(next, urlKey)) return;
+    if ((next[urlKey] ?? fallback) === (current[urlKey] ?? fallback)) return;
+    for (const key of keys) {
+      if (next[key] !== undefined || current[key] === undefined) continue;
+      const name = `${prefix}.${key}`;
+      const advice = label === "flag" && key === "apiKey" ? "pass --api-key for the new URL" : `set ${name} in the same place`;
+      notes.push(`${label} changes ${prefix}.${urlKey}, so ${name} from ${sources.get(name)} is not used; ${advice}`);
+      delete current[key];
+      sources.delete(name);
+    }
+  };
+  pair(next, current, "endpoint", "url", ["apiKey", "organization", "project"], DEFAULT_BASE_URL);
+  const providers = layer["providers"];
+  const previous = target["providers"];
+  if (!isPlain(providers) || !isPlain(previous)) return;
+  for (const [id, provider] of Object.entries(providers)) {
+    const prior = previous[id];
+    if (isPlain(provider) && isPlain(prior)) pair(provider["settings"], prior["settings"], `providers.${id}.settings`, "baseURL", ["apiKey"]);
   }
+}
+
+/** A slash is also valid in a legacy model ID (e.g. on OpenRouter). */
+function providerPrefix(model: unknown): string | undefined {
+  if (typeof model !== "string") return undefined;
+  const slash = model.indexOf("/");
+  return slash > 0 ? model.slice(0, slash) : undefined;
+}
+
+export interface ModelRoute {
+  readonly model: string;
+  readonly label: string;
+  readonly contextWindow: number | undefined;
+  readonly endpoint: EndpointSettings;
+  readonly apiKeySetting: string;
+  readonly provider?: string;
+  readonly retargeted?: true;
+}
+
+export function retargetedKeyHint(route: ModelRoute): string {
+  const alternative = route.provider
+    ? `To keep the key off the command line, set providers.${route.provider}.settings.baseURL and reference an exported variable in its apiKey, then omit --base-url.`
+    : "To keep the key off the command line, export OPENAI_BASE_URL alongside OPENAI_API_KEY and omit --base-url. Make sure no endpoint config overrides the URL.";
+  return `no API key: --base-url changes the destination; pass --api-key for the new URL (inherited credentials are not sent). ${alternative}`;
+}
+
+export interface ModelChoice { readonly id: string; readonly label: string; readonly name?: string }
+
+export function selectedModel(loaded: LoadedSettings): string {
+  return loaded.settings.model ?? DEFAULT_MODEL;
+}
+
+function configuredProvider(loaded: LoadedSettings, model: string): string | undefined {
+  const prefix = providerPrefix(model);
+  return prefix && Object.hasOwn(loaded.settings.providers, prefix) ? prefix : undefined;
+}
+
+function modelEntry(provider: ProviderSettings, key: string): ProviderModelSettings | undefined {
+  return provider.models && Object.hasOwn(provider.models, key) ? provider.models[key] : undefined;
+}
+
+/** Local catalog only: do not contact providers or include explicitly disabled rows. */
+export function modelChoices(loaded: LoadedSettings, current = selectedModel(loaded), env = process.env): ModelChoice[] {
+  const ids = new Set([current, selectedModel(loaded), ...(env["ASK_MODELS"] ?? "").split(/\s+/)]);
+  for (const [provider, settings] of Object.entries(loaded.settings.providers)) {
+    for (const key of Object.keys(settings.models ?? {})) ids.add(`${provider}/${key}`);
+  }
+  const choices: ModelChoice[] = [];
+  for (const id of ids) {
+    if (!isModelSelection(id)) continue;
+    const prefix = configuredProvider(loaded, id);
+    if (!prefix) { choices.push({ id, label: id }); continue; }
+    const provider = loaded.settings.providers[prefix]!;
+    const key = id.slice(prefix.length + 1);
+    const entry = modelEntry(provider, key);
+    if (key && !entry?.disabled) {
+      const name = entry?.name;
+      choices.push({ id, label: `${provider.name ?? prefix} / ${name ?? key}`, ...(name ? { name } : {}) });
+    }
+  }
+  return choices;
+}
+
+const MODEL_COMMAND = "/model selection";
+const isModelSelection = (value: unknown): value is string => typeof value === "string" && /^\S+$/u.test(value) && !/[\x00-\x1f\x7f]/u.test(value);
+
+export function selectModel(loaded: LoadedSettings, model: string): LoadedSettings {
+  if (!isModelSelection(model)) throw new ConfigFileError("/model expects a single model ID");
+  const { modelSelectionError: _error, ...config } = loaded;
+  return { ...config, settings: { ...loaded.settings, model }, sources: new Map(loaded.sources).set("model", MODEL_COMMAND) };
+}
+
+function modelSelectionFile(root: string, dir: string): string {
+  const scope = createHash("sha256").update(root).digest("hex");
+  return path.join(dir, "model-selections", `${scope}.json`);
+}
+
+/** A saved project selection sits below explicit launch overrides and above config. */
+export async function loadModelSelection(loaded: LoadedSettings, env = process.env, inspect = false): Promise<LoadedSettings> {
+  const source = loaded.sources.get("model");
+  if (source === "flag" || source === "env ASK_MODEL") return loaded;
+  let dir: string;
+  try { dir = routingStateDir(env, "use a saved model selection"); } catch (error) {
+    if (!(error instanceof ConfigFileError)) throw error;
+    return { ...loaded, notes: [...loaded.notes, `not reading saved model selections: ${error.message}; using configured model selection`] };
+  }
+  let root = loaded.projectRoot;
+  let filename: string;
+  const invalid = (reason: string): LoadedSettings => {
+    const message =
+      `saved model selection in ${terminalField(filename)}: ${reason}. Refusing to fall back to another model. ` +
+      "Use --model or ASK_MODEL for this run, or run ask /model <name> to replace the saved selection.";
+    if (inspect) return { ...loaded, modelSelectionError: message };
+    throw new ConfigFileError(message);
+  };
+  let file: Awaited<ReturnType<typeof readConfigFile>>;
+  for (;;) {
+    filename = modelSelectionFile(root, dir);
+    try { file = await readConfigFile(filename, true); break; } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") return invalid(code === "ELOOP" ? "symbolic links are not allowed" : `cannot read the saved file${code ? ` (${code})` : ""}`);
+      const parent = path.dirname(root);
+      if (loaded.hasGitRoot || parent === root) return loaded;
+      // Even if Git can't report its root, don't inherit from outside a checkout.
+      // Treat any .git entry (including a worktree file) as a boundary.
+      const boundary = await lstat(path.join(root, ".git")).then(() => true,
+        (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
+      if (boundary) return loaded;
+      root = parent;
+    }
+  }
+  if ("refused" in file) return invalid(file.refused);
+  let value: unknown;
+  try { value = JSON.parse(file.text); } catch { return invalid("invalid JSON"); }
+  if (!isPlain(value) || !isModelSelection(value["model"]) ||
+      (value["provider"] !== null && (typeof value["provider"] !== "string" || value["provider"] !== providerPrefix(value["model"])))) {
+    return invalid("invalid model or provider record");
+  }
+  const current = configuredProvider(loaded, value["model"]) ?? null;
+  // Don't reroute a saved ID if a provider is added or removed.
+  if (value["provider"] !== current) {
+    const model = terminalField(value["model"]);
+    return invalid(value["provider"] === null
+      ? `${model} was saved for the legacy endpoint but now selects provider ${terminalField(current!)}`
+      : `${model} refers to provider ${terminalField(value["provider"])}, which is no longer configured`);
+  }
+  const selection = selectModel(loaded, value["model"]);
+  return root === loaded.projectRoot ? selection : {
+    ...selection, notes: [...selection.notes, `using saved model selection from ${terminalField(root)} (no Git root detected)`],
+  };
+}
+
+export async function saveModelSelection(loaded: LoadedSettings, env = process.env): Promise<void> {
+  const model = selectedModel(loaded);
+  const file = modelSelectionFile(loaded.projectRoot, routingStateDir(env, "save a model selection"));
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify({ model, provider: configuredProvider(loaded, model) ?? null })}\n`, { mode: 0o600, flag: "wx" });
+    await rename(temporary, file);
+  } finally { await rm(temporary, { force: true }); }
+}
+
+/** Resolve the wire model ID and its endpoint together, without borrowing legacy credentials. */
+export function resolveModel(loaded: LoadedSettings): ModelRoute {
+  if (loaded.modelSelectionError) throw new ConfigFileError(loaded.modelSelectionError);
+  const { settings, sources } = loaded;
+  const selection = selectedModel(loaded);
+  const id = configuredProvider(loaded, selection);
+  if (!id) {
+    const retargeted = sources.get("endpoint.url") === "flag" &&
+      (settings.endpoint.url ?? DEFAULT_BASE_URL) !== (loaded.legacyBaseURLBeforeFlags ?? DEFAULT_BASE_URL);
+    return {
+      model: selection, label: selection, contextWindow: settings.tui.contextWindow,
+      endpoint: settings.endpoint, apiKeySetting: "endpoint.apiKey",
+      ...(retargeted ? { retargeted: true as const } : {}),
+    };
+  }
+  const provider = settings.providers[id]!;
+  const key = selection.slice(id.length + 1);
+  if (!key) throw new ConfigFileError(`model ID missing after ${terminalField(id)}/`);
+  const entry = modelEntry(provider, key);
+  const source = sources.get("model");
+  if (entry?.disabled && source !== "flag" && source !== "env ASK_MODEL" && source !== MODEL_COMMAND) {
+    throw new ConfigFileError(`model ${terminalField(selection)} is disabled as a config default; select it explicitly with /model, --model or ASK_MODEL`);
+  }
+  const prefix = `providers.${id}.settings`;
+  const overrideURL = sources.get("endpoint.url") === "flag";
+  const url = overrideURL ? settings.endpoint.url : provider.settings?.baseURL;
+  if (!url) throw new ConfigFileError(`set ${prefix}.baseURL or pass --base-url to use ${terminalField(selection)}`);
+  const retargeted = overrideURL && url !== provider.settings?.baseURL;
+  const apiKey = sources.get("endpoint.apiKey") === "flag" ? settings.endpoint.apiKey : retargeted ? undefined : provider.settings?.apiKey;
+  return {
+    model: entry?.modelID ?? key, label: `${provider.name ?? id} / ${entry?.name ?? key}`,
+    contextWindow: settings.tui.contextWindow ?? entry?.limit?.context,
+    endpoint: apiKey === undefined ? { url } : { url, apiKey }, apiKeySetting: `${prefix}.apiKey`,
+    provider: id, ...(retargeted ? { retargeted: true as const } : {}),
+  };
 }
 
 /** Load common and active-interface layers. Throws ConfigFileError for invalid active files or values. */
@@ -787,10 +1088,17 @@ export async function loadSettings(options: LoadOptions = {}): Promise<LoadedSet
   const layers: LayerInfo[] = [];
   const merged: Plain = {};
   const sources = new Map<string, string>();
+  const modelLayers: { label: string; data: Plain; providersTrusted: boolean | undefined }[] = [];
+  const ignoredProviders = new Set<string>();
+  const mergeLayer = (data: Plain, label: string, providersTrusted?: boolean) => {
+    const { model, ...rest } = data;
+    if (model !== undefined) modelLayers.push({ label, data: { model }, providersTrusted });
+    merge(merged, rest, label, sources);
+  };
   const apply = (label: string, data: Plain, files: readonly string[], info: Partial<LayerInfo> = {}) => {
     const clean = dropEmpty(data);
     pairEndpoint(merged, clean, label, sources, notes);
-    merge(merged, clean, label, sources);
+    mergeLayer(clean, label, info.providersTrusted);
     layers.push({ label, files, ...info });
   };
 
@@ -820,13 +1128,16 @@ export async function loadSettings(options: LoadOptions = {}): Promise<LoadedSet
     }
   }
 
-  const root = await realpath(await projectRoot(cwd)).catch(() => path.resolve(cwd));
+  const git = await gitRoot(cwd);
+  const root = await realpath(git ?? cwd).catch(() => path.resolve(cwd));
   const files = await projectFiles(root, names);
   let trusted = false;
+  let providersTrusted = false;
   if (files.length) {
-    const recorded = (await readTrust(env)).projects[root];
+    const recorded = (await readTrust(env, notes)).projects[root];
     trusted = recorded !== undefined && recorded.hash === await hashFiles(root, files);
-    if (recorded && !trusted) notes.push(`project config in ${terminalField(root)} changed since it was trusted; run ask /trust again to allow its endpoint and {env:} settings`);
+    providersTrusted = trusted && recorded?.providerTrustVersion === PROVIDER_TRUST_VERSION;
+    if (recorded && !trusted) notes.push(`project config in ${terminalField(root)} changed since it was trusted; run ask /trust again to allow its endpoint, providers and {env:} settings`);
   }
   // Project instructions are the repository's content: read them, but keep an
   // untrusted project's files inside it.
@@ -842,8 +1153,16 @@ export async function loadSettings(options: LoadOptions = {}): Promise<LoadedSet
     const [layer] = await readDirectory(path.dirname(file), [name], notes);
     if (!layer) continue;
     const label = `project ${path.relative(root, file)}`;
-    const data = trusted ? substitute(layer.data, env) as Plain : restrict(layer.data, label, notes);
-    apply(label, listInstructions(data, path.dirname(file), label, within, true), [file], { trusted });
+    if (!providersTrusted && isPlain(layer.data["providers"])) {
+      for (const id of Object.keys(layer.data["providers"])) ignoredProviders.add(id);
+    }
+    let data: Plain;
+    if (trusted && !providersTrusted) {
+      const { providers, ...legacy } = layer.data;
+      if (providers !== undefined) notes.push(`${label}: ignored providers (run ask /trust again to authorize project providers)`);
+      data = substitute(legacy, env) as Plain;
+    } else data = trusted ? substitute(layer.data, env) as Plain : restrict(layer.data, label, notes);
+    apply(label, listInstructions(data, path.dirname(file), label, within, true), [file], { trusted, providersTrusted });
   }
   if (!dotAskAgents) await agents(path.join(root, ".ask"), "project .ask/AGENTS.md", within, true);
 
@@ -863,21 +1182,41 @@ export async function loadSettings(options: LoadOptions = {}): Promise<LoadedSet
     apply(`env ${name}`, single, []);
   }
 
+  const legacyBaseURLBeforeFlags = (merged["endpoint"] as EndpointSettings | undefined)?.url;
   if (options.flags) {
     const flags = dropEmpty(validate(scoped(options.flags), ALL, "flags", notes));
-    // Explicit on the command line: a flag URL keeps the effective key.
-    merge(merged, flags, "flag", sources);
+    pairEndpoint(merged, flags, "flag", sources, notes);
+    mergeLayer(flags, "flag");
     layers.push({ label: "flags", files: [] });
+  }
+
+  // An untrusted model preference can change the model, not the destination.
+  // Check against the final provider map, including providers from inline config.
+  const providers = (merged["providers"] ?? {}) as Settings["providers"];
+  const route = (model: unknown) => {
+    const id = providerPrefix(model);
+    return id && Object.hasOwn(providers, id) ? id : undefined;
+  };
+  for (const { label, data, providersTrusted: maySwitch } of modelLayers) {
+    const id = providerPrefix(data["model"]);
+    if (maySwitch === false && (route(data["model"]) !== route(merged["model"]) ||
+        (id && !Object.hasOwn(providers, id) && ignoredProviders.has(id)))) {
+      notes.push(`${label}: ignored model (${trusted ? "run ask /trust again to authorize switching providers" : "an untrusted project cannot change providers; see ask /trust"})`);
+      continue;
+    }
+    merge(merged, data, label, sources);
   }
 
   return {
     settings: {
       ...merged,
       endpoint: (merged["endpoint"] ?? {}) as EndpointSettings,
+      providers,
       cli: (merged["cli"] ?? {}) as Settings["cli"],
       tui: (merged["tui"] ?? {}) as Settings["tui"],
     } as Settings,
-    sources, layers, notes, projectRoot: root, instructions, directories,
+    sources, layers, notes, projectRoot: root, hasGitRoot: git !== null, instructions, directories,
+    ...(legacyBaseURLBeforeFlags === undefined ? {} : { legacyBaseURLBeforeFlags }),
   };
 }
 
@@ -885,7 +1224,8 @@ export async function loadSettings(options: LoadOptions = {}): Promise<LoadedSet
 export function describeSettings(loaded: LoadedSettings): string {
   const lines = ["Config layers (lowest precedence first):"];
   for (const layer of loaded.layers) {
-    const trust = layer.trusted === undefined ? "" : layer.trusted ? " (trusted)" : " (untrusted: endpoint and {env:} ignored)";
+    const trust = layer.trusted === undefined ? "" : !layer.trusted ? " (untrusted: endpoint, providers and {env:} ignored)"
+      : layer.providersTrusted ? " (trusted)" : " (trusted; provider changes require ask /trust again)";
     lines.push(`  ${terminalField(layer.label)}${trust}${layer.files.length ? `: ${layer.files.map(terminalField).join(", ")}` : ""}`);
   }
   lines.push("", "Settings:");
@@ -893,8 +1233,8 @@ export function describeSettings(loaded: LoadedSettings): string {
     for (const [key, item] of Object.entries(value)) {
       const name = prefix ? `${prefix}.${key}` : key;
       if (isPlain(item)) { walk(item, name); continue; }
-      const shown = name === "endpoint.apiKey" ? "(set)" : JSON.stringify(item);
-      lines.push(`  ${name} = ${terminalField(shown)}  (${terminalField(loaded.sources.get(name) ?? "default")})`);
+      const shown = key === "apiKey" ? "(set)" : JSON.stringify(item);
+      lines.push(`  ${terminalField(name)} = ${terminalField(shown)}  (${terminalField(loaded.sources.get(name) ?? "default")})`);
     }
   };
   walk(loaded.settings as unknown as Plain, "");
@@ -905,5 +1245,6 @@ export function describeSettings(loaded: LoadedSettings): string {
     }
   }
   if (loaded.notes.length) lines.push("", "Notes:", ...loaded.notes.map((note) => `  ${note}`));
+  if (loaded.modelSelectionError) lines.push("", `Model selection unavailable: ${loaded.modelSelectionError}`);
   return lines.join("\n");
 }

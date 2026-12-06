@@ -445,14 +445,56 @@ Safety rules:
   names any files already written. Review your diffs and keep backups/commits.
 
 This initial TUI supports updates to existing files only. Use `ask /create` for
-new files. The TUI starts temporary. `/sessions` lists saved threads in this
-repository. Enter `/switch` to browse them: **↑/↓** highlights a thread,
+new files. The TUI opens the same thread as an interactive `ask` invocation:
+`ASK_SESSION` if it names a thread, otherwise the project's selected thread or
+`default`. It creates the thread if needed, so `/rename` works immediately.
+Use `ask-tui --new` to create a separate empty saved thread, just like `/new`.
+It leaves the previous thread intact and takes precedence over `ASK_SESSION`.
+Use `ask-tui --no-session` or `ASK_SESSION=0` to start temporary instead.
+`--new` and `--no-session` cannot be combined.
+At launch, `ask-tui` uses the project's saved `ask /model <name>` selection unless
+`--model` or `ASK_MODEL` overrides it. An invalid saved selection stops startup
+instead of falling back to another provider; `ask-tui --show-config` still works
+and reports the problem. `/model` opens a searchable selector
+for locally configured models and `ASK_MODELS`
+entries. Use **↑/↓** and **Enter** to switch, or type `/model <name>` directly.
+Switching changes the provider and model for this run without clearing history;
+the next request sends that history to the selected provider. To switch providers
+after launching with `--base-url` or `--api-key`, relaunch without those overrides.
+If you change the destination with `--base-url`, pass `--api-key` for the new URL
+unless it is loopback. `--allow-insecure-http` only authorizes the exact remote
+HTTP URL selected at launch, not any other destination you switch to later.
+
+`/sessions` lists saved threads in this repository. Enter `/switch` to browse them: **↑/↓** highlights a thread,
 **Enter** opens it, and **Esc** closes the picker. Typing `/switch work`
 directly resumes the same thread as `ask --session work`, or creates it if new.
 Switch to an unused name to save a temporary conversation. To open an existing
 thread instead, first save or discard nonempty temporary work. After selection,
 turns and context changes are saved locally; old answers have no Apply controls.
 Switches cannot apply pending edits: resolve them before switching.
+
+Use `/reset` to open a thread picker with the current chat highlighted. Press
+**Enter** to permanently delete the selected thread and its pre-compaction backup,
+or **Esc** to cancel. `/reset <name>` deletes that exact saved thread without
+opening the picker. Resetting the current saved chat discards its pending edits
+and starts a new empty saved thread. Other terminals follow the replacement on
+their next plain launch only if the deleted thread was selected for the project.
+Resetting a temporary chat keeps it temporary; resetting another thread leaves
+this chat alone.
+Use `/clear` to keep the current thread and its attachments and skills.
+
+Use `/session` for a read-only report on the current thread: its name, scope,
+last update, turn count, estimated history size, token usage, storage path,
+attachments and skills. Temporary chats are marked as not saved. The command
+doesn't call the model or repeat the conversation shown in the transcript.
+
+Use `/compact` on a saved thread to make one model request that summarizes its
+active history. The TUI appends a **History compacted** divider and the summary
+without removing earlier messages, even when you reopen the thread. Future
+requests use the summary instead of the earlier turns. Attachments and skills
+stay selected, and the original thread is backed up alongside it as
+`.pre-compact.json`. Save temporary chats with `/switch <name>` first and
+resolve any pending edits before compacting.
 
 With the composer focused, press **Up** for your last prompt, then older prompts
 from this thread. **Down** moves forward and restores your original draft.

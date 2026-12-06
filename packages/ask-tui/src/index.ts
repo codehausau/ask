@@ -3,8 +3,8 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { createClient, DEFAULT_MODEL, isInsecureHttpEndpoint, isLoopbackEndpoint } from "@codehaus-au/ask/internal/chat";
-import { describeSettings, flagLayer, globalConfigDir, loadSettings, saveGlobalSetting } from "@codehaus-au/ask/internal/config";
+import { createClient, endpointPermission, isLoopbackEndpoint } from "@codehaus-au/ask/internal/chat";
+import { describeSettings, flagLayer, globalConfigDir, loadModelSelection, loadSettings, modelChoices, resolveModel, retargetedKeyHint, saveGlobalSetting, selectedModel, selectModel, type ModelRoute } from "@codehaus-au/ask/internal/config";
 import { legacyEnvNotice } from "@codehaus-au/ask/internal/env";
 import { loadInstructions, renderInstructions } from "@codehaus-au/ask/internal/instructions";
 import { mentionCandidates } from "@codehaus-au/ask/internal/refs";
@@ -20,7 +20,7 @@ Usage: ask-tui [--model <id>] [--base-url <url>] [--api-key <key>]
                [--system <text>] [--max-tokens <n>] [--temperature <n>]
                [--allow-insecure-http] [--skill <name>]... [--list-skills]
                [--context-window <tokens>] [--timeout <seconds>] [--theme <name>] [--no-mouse]
-               [--config <dir>] [--show-config] [--no-instructions]
+               [--config <dir>] [--show-config] [--no-instructions] [--new | --no-session]
 Configuration is shared with ask (lowest precedence first): ~/.config/ask/ (or
 $XDG_CONFIG_HOME/ask), --config <dir> or $ASK_CONFIG, the project's ask.json(c),
 its .ask/ directory, $ASK_CONFIG_CONTENT, ASK_* variables, then flags. TUI settings
@@ -33,12 +33,15 @@ instructions files, are added to the system prompt; --no-instructions skips them
 One logical completion per submission; no model tools or agent loop.
 Up to two SDK retries resend the same request body after transient failures.
 Mention @files or @folders anywhere. Suggested updates require review and /apply.
-History is temporary until /switch <name> saves or opens a shared CLI thread.
+Opens the current shared CLI thread (default if none is selected).
+ --new creates a separate empty saved thread, even if ASK_SESSION=0.
+ --no-session or ASK_SESSION=0 starts a temporary chat; /switch can save it later.
 Ctrl+C copies a selection, otherwise exits.
 Ctrl+D always exits. /help lists commands.
 --skill selects instructions for this chat; repeat to compose skills.
 --list-skills lists discovered skills offline; no key or terminal required.
---context-window (ASK_CONTEXT_WINDOW, tui.contextWindow): capacity in tokens.
+--context-window (ASK_CONTEXT_WINDOW, tui.contextWindow): capacity in tokens;
+  defaults to the selected model's limit.context when configured.
 It is never looked up. When set, the oldest history is dropped so each estimated
 request fits, and a message too large even without history is refused before
 sending. Without it, resent history is capped at about 32000 tokens.
@@ -60,7 +63,7 @@ async function main() {
     "context-window": { type: "string" }, "no-mouse": { type: "boolean" },
     timeout: { type: "string" }, theme: { type: "string" },
     config: { type: "string" }, "show-config": { type: "boolean" }, "no-instructions": { type: "boolean" },
-    "check-config": { type: "boolean" },
+    "check-config": { type: "boolean" }, new: { type: "boolean" }, "no-session": { type: "boolean" },
   } });
   if (values.help) { process.stdout.write(HELP); return; }
   if (!("Bun" in globalThis)) throw new Error("ask-tui requires Bun 1.3.14+; the existing ask CLI still runs on Node.");
@@ -82,7 +85,7 @@ async function main() {
     ].join("\n"));
     return;
   }
-  const loaded = await loadSettings({
+  const configured = await loadSettings({
     interface: values["check-config"] ? "all" : "tui",
     cwd, configDir: values.config,
     flags: flagLayer([
@@ -98,14 +101,15 @@ async function main() {
       ["--no-mouse", values["no-mouse"] ? "false" : undefined, ["tui", "mouse"]],
     ]),
   });
-  if (values["show-config"] || values["check-config"]) { process.stdout.write(`${describeSettings(loaded)}\n`); return; }
+  const loaded = values["check-config"] ? configured : await loadModelSelection(configured, process.env, values["show-config"] === true);
+  if (values["show-config"] || values["check-config"]) {
+    if (values["check-config"]) resolveModel(loaded);
+    process.stdout.write(`${describeSettings(loaded)}\n`);
+    return;
+  }
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("ask-tui requires an interactive terminal. Use ask for pipes and scripts.");
   const { settings } = loaded;
-  const baseURL = settings.endpoint.url;
-  if (isInsecureHttpEndpoint(baseURL) && !values["allow-insecure-http"]) {
-    throw new Error("Refusing unencrypted remote HTTP; use HTTPS or explicitly pass --allow-insecure-http.");
-  }
-  const model = settings.model ?? DEFAULT_MODEL;
+  const route = resolveModel(loaded);
   const timeoutMs = settings.timeout === undefined ? DEFAULT_RESPONSE_TIMEOUT_MS : timeoutSecondsToMs(settings.timeout);
   const customThemes = await loadCustomThemes(loaded.directories);
   let theme = settings.tui.theme ?? "ask";
@@ -123,31 +127,49 @@ async function main() {
       throw new Error([error instanceof Error ? error.message : String(error), ...customThemes.notes].join("\n"));
     }
   }
-  const apiKey = settings.endpoint.apiKey;
-  if (!apiKey && !isLoopbackEndpoint(baseURL)) {
-    // .env files that earlier versions read: the working directory and install location.
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    const legacy = await legacyEnvNotice([path.join(cwd, ".env"), path.resolve(here, "..", "..", ".env"), path.resolve(here, "..", ".env")]);
-    const pairing = loaded.notes.filter((note) => note.includes("endpoint.apiKey"));
-    throw new Error(`no API key: export OPENAI_API_KEY, set endpoint.apiKey in ${path.join(globalConfigDir(), "ask.json")}, or pass --api-key` +
-      pairing.map((note) => `\n${note}`).join("") + (legacy ? `\n${legacy}` : "") +
-      "\nRun ask-tui --show-config to see where each setting comes from.");
-  }
+  const lifetime = new AbortController();
+  const permitsEndpoint = endpointPermission(route.endpoint.url, values["allow-insecure-http"] === true);
+  const connect = async (target: ModelRoute) => {
+    const { endpoint, apiKeySetting, retargeted } = target;
+    const { apiKey, url: baseURL, organization, project } = endpoint;
+    if (!permitsEndpoint(baseURL)) {
+      throw new Error("Refusing unencrypted remote HTTP; use HTTPS or launch with this model and --allow-insecure-http to authorize its startup URL.");
+    }
+    if (!apiKey && !isLoopbackEndpoint(baseURL)) {
+      if (retargeted) throw new Error(retargetedKeyHint(target));
+      // .env files that earlier versions read: the working directory and install location.
+      const here = path.dirname(fileURLToPath(import.meta.url));
+      const legacy = await legacyEnvNotice([path.join(cwd, ".env"), path.resolve(here, "..", "..", ".env"), path.resolve(here, "..", ".env")]);
+      const pairing = loaded.notes.filter((note) => note.includes(`${apiKeySetting} `));
+      const exportHint = apiKeySetting === "endpoint.apiKey" ? "export OPENAI_API_KEY, " : "";
+      throw new Error(`no API key: ${exportHint}set ${apiKeySetting} in ${path.join(globalConfigDir(), "ask.json")}, or pass --api-key` +
+        pairing.map((note) => `\n${note}`).join("") + (legacy ? `\n${legacy}` : "") +
+        "\nRun ask-tui --show-config to see where each setting comes from.");
+    }
+    return createClient({ apiKey, baseURL, organization, project, timeoutMs, signal: lifetime.signal });
+  };
   const readInstructions = () => values["no-instructions"]
     ? Promise.resolve({ files: [], notes: [] })
     : loadInstructions(loaded.instructions, loaded.projectRoot);
   const startupInstructions = await readInstructions();
-  const lifetime = new AbortController();
-  const chat = new TuiChat(createClient({
-    apiKey, baseURL, organization: settings.endpoint.organization, project: settings.endpoint.project,
-    timeoutMs, signal: lifetime.signal,
-  }), {
-    cwd, scope: loaded.projectRoot, model, baseURL, system: settings.system ?? "",
+  const chat = await TuiChat.launch(await connect(route), {
+    cwd, scope: loaded.projectRoot, model: route.model, baseURL: route.endpoint.url, system: settings.system ?? "",
     maxTokens: settings.maxTokens, temperature: settings.temperature,
-    contextWindow: settings.tui.contextWindow,
+    contextWindow: route.contextWindow,
+    modelSelection: {
+      initial: selectedModel(loaded), choices: (current) => modelChoices(configured, current),
+      async connect(id) {
+        const next = resolveModel(selectModel(loaded, id));
+        if (next.apiKeySetting !== route.apiKeySetting &&
+            (loaded.sources.get("endpoint.url") === "flag" || loaded.sources.get("endpoint.apiKey") === "flag")) {
+          throw new Error("To switch providers, relaunch without --base-url or --api-key. These flags apply to the startup provider.");
+        }
+        return { client: await connect(next), route: next };
+      },
+    },
     skillRoots: skillSearchPaths(cwd, process.env, values.config),
     instructions: async () => renderInstructions((await readInstructions()).files),
-  });
+  }, { newThread: values.new, noSession: values["no-session"] });
   await chat.selectSkills(values.skill ?? []);
   // Never load the native UI from the existing Node entry point or offline help.
   const [{ createCliRenderer }, { mountChatUI }] = await Promise.all([
@@ -177,7 +199,7 @@ async function main() {
         warning: winner ? `Saved, but ${terminalField(winner)} also sets the theme and takes precedence next time.` : undefined,
       };
     };
-    mountChatUI(renderer, chat, model, {
+    mountChatUI(renderer, chat, route.label, {
       theme, notices, saveTheme, loadCandidates: () => mentionCandidates(cwd),
       ...(settings.tui.updateView ? { updateView: settings.tui.updateView } : {}),
     });

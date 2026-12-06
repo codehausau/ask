@@ -1,16 +1,16 @@
-import type { CliRenderer, KeyEvent } from "@opentui/core";
+import { bold, fg, StyledText, type CliRenderer, type KeyEvent } from "@opentui/core";
 import { terminalField } from "@codehaus-au/ask/internal/terminal";
 import type { UpdateView } from "@codehaus-au/ask/internal/config";
 import { SkillResolutionError } from "@codehaus-au/ask/internal/skills";
 import { TuiChat } from "./chat.ts";
-import { themeModes, type ThemeMode } from "./themes.ts";
+import { ASK_PALETTE, themeModes, type ThemeMode } from "./themes.ts";
 import { TuiTheme } from "./theme.ts";
 import { createChatLayout } from "./layout.ts";
 import { createTranscript } from "./transcript.ts";
 import type { UpdateAction } from "./update-panel.ts";
 import { createClipboardController, type ClipboardFactory } from "./clipboard.ts";
 import { createCompletion, type UIState } from "./completion.ts";
-import { dispatchCommand } from "./commands.ts";
+import { dispatchCommand, threadContextSummary } from "./commands.ts";
 
 export { TUI_HELP } from "./commands.ts";
 export { SIDEBAR_MIN_WIDTH, SIDEBAR_MIN_COLUMNS, CHAT_MIN_COLUMNS } from "./layout.ts";
@@ -37,7 +37,8 @@ export function mountChatUI(renderer: CliRenderer, chat: TuiChat, model: string,
   let browse: { index: number; draft: string; cursor: number } | null = null;
   let generation = 0;
   const layout = createChatLayout(renderer, model, chat.sessionStats.cwd, {
-    onSubmit: () => { void submit(); },
+    // Only a picker confirmation may submit a reset filter, including on alternate submit keys.
+    onSubmit: () => { if (!completion?.pickingResetThread && !completion?.pickingModel) void submit(); },
     onContentChange: () => { if (!recalling) completion?.contentChanged(); },
     onCursorChange: () => { if (!recalling) completion?.refresh(); },
   });
@@ -51,9 +52,26 @@ export function mountChatUI(renderer: CliRenderer, chat: TuiChat, model: string,
     theme.select(name, mode); view.updateStyle(); paintTheme();
   }
   function refreshSummary() {
-    if (state.alive) layout.refreshSummary(chat.sessionStats, chat.activeSkillNames, chat.pendingCount, chat.threadName);
+    if (state.alive) {
+      const stats = chat.sessionStats;
+      // Before context is collected, show the selected paths without expanding folders or reading files.
+      layout.refreshSummary({ ...stats, files: chat.hasCollectedContext ? stats.files : chat.attachmentPaths },
+        chat.activeSkillNames, chat.pendingCount, chat.threadName);
+    }
   }
   function addText(content: string, color?: string) { if (state.alive) view.addText(content, color); }
+  function addCompaction(summary: string) { if (state.alive) view.addCompaction(summary); }
+  function restoreTranscript() {
+    if (!state.alive) return;
+    for (const turn of chat.transcriptTurns) {
+      if (turn.summary) addCompaction(turn.answer);
+      else {
+        view.addUserMessage(turn.prompt ?? turn.question);
+        view.addSavedAnswer(turn.answer);
+      }
+      for (const note of turn.decisions ?? []) addText(note);
+    }
+  }
   // A confirmed theme choice (not a preview) becomes the default, one save at a time.
   let saving: Promise<void> = Promise.resolve();
   function themeChosen(name: string, mode: ThemeMode) {
@@ -106,7 +124,7 @@ export function mountChatUI(renderer: CliRenderer, chat: TuiChat, model: string,
     }
   }
 
-  async function submit() {
+  async function submit(resetRevision?: string) {
     if (state.working || !state.alive) return;
     const original = input.plainText;
     const text = original.trim();
@@ -119,21 +137,18 @@ export function mountChatUI(renderer: CliRenderer, chat: TuiChat, model: string,
     try {
       const command = await dispatchCommand(text, chat, {
         quit: () => renderer.destroy(), clear: () => { generation++; if (state.alive) view.clear(); }, review, rejected: view.rejected,
-        restored: () => {
-          if (!state.alive) return;
-          for (const turn of chat.savedTurns) {
-            if (!turn.summary) view.addUserMessage(turn.prompt ?? turn.question);
-            view.addText(`${turn.summary ? "Summary: " : ""}${turn.answer}`);
-            for (const note of turn.decisions ?? []) view.addText(note);
-          }
+        restored: restoreTranscript,
+        compacting: () => {
+          if (state.alive) status.content = new StyledText([fg(ASK_PALETTE.accent)(bold("Compacting thread…"))]);
         },
+        compacted: addCompaction,
         applied: (paths) => { if (state.alive) view.applied(paths); }, copy: clipboard.copyText,
         addText, openManager: (mode, query) => completion!.openManager(mode, query),
-      });
+        modelChanged: (label) => { if (state.alive) { model = label; layout.setModel(label); } },
+      }, resetRevision);
       if (command === "return" || !state.alive) return;
       if (command === "prompt") {
         view.addUserMessage(text); status.content = `Waiting for ${terminalField(model)}…`;
-        // Only a model request shows the waiting timer; local commands do not.
         const started = Date.now();
         timer = setInterval(() => {
           if (state.alive) status.content = `Waiting for ${terminalField(model)}… ${((Date.now() - started) / 1000).toFixed(1)}s · no automatic follow-up`;
@@ -160,8 +175,9 @@ export function mountChatUI(renderer: CliRenderer, chat: TuiChat, model: string,
         addText(error instanceof Error ? error.message : String(error), "#fda4af");
         if (error instanceof SkillResolutionError && error.candidates.length) addText(error.candidates.map(terminalField).join("\n"), "#fcd34d");
         if (!input.plainText) {
-          input.setText(original); input.gotoBufferEnd();
-          status.content = "Failed · draft restored";
+          // Retrying a picker confirmation must not turn it into an unchecked /reset <name>.
+          input.setText(resetRevision === undefined ? original : "/reset"); input.gotoBufferEnd();
+          status.content = resetRevision === undefined ? "Failed · draft restored" : "Reset failed · reopen /reset to refresh";
         } else {
           status.content = "Failed · kept your current draft";
         }
@@ -219,8 +235,13 @@ export function mountChatUI(renderer: CliRenderer, chat: TuiChat, model: string,
     view.dispose();
   });
   addText("Ask a question or discuss a function. Attach @files or @folders anywhere.\nSuggested <update> blocks become reviewable diffs, never automatic writes. /help for commands.");
+  if (chat.resumedThreadName !== null) {
+    addText(`Resumed saved thread: ${terminalField(chat.resumedThreadName)}`, ASK_PALETTE.accent);
+    addText(threadContextSummary(chat));
+  }
   for (const notice of options.notices ?? []) addText(notice, "#fcd34d");
-  if (chat.activeSkillNames.length) addText(`Active skills: ${chat.activeSkillNames.map(terminalField).join(", ")}`);
+  if (chat.resumedThreadName === null && chat.activeSkillNames.length) addText(`Active skills: ${chat.activeSkillNames.map(terminalField).join(", ")}`);
+  restoreTranscript();
   refreshSummary();
   return {
     input, composer: layout.composer, sidebar: layout.sidebar, sidebarDivider: layout.sidebarDivider,

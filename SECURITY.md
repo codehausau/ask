@@ -27,7 +27,8 @@ will *not* do.
 | The model cannot initiate reads | Inputs come from user/configuration-controlled attachments, instructions, skills and history, plus CLI stdin; no model-directed filesystem or network tools |
 | Nothing is written to your source tree unless you authorize it | CLI `/write` and `/create` explicitly name targets; TUI proposals require Review or `/review`, then Apply or `/apply` |
 | Credential-named attachments are filtered | `.env*`, `ask.json`, `ask.jsonc`, `*.pem`, `*.key`, `*.p12`, `id_rsa`, `credentials.json` and similar are skipped even when named explicitly; only the CLI offers `--include-secrets` |
-| An untrusted repository cannot choose your endpoint or key | Project configuration cannot set `endpoint` or use `{env:}` until `ask /trust` records its exact contents; `.env` files are not loaded as configuration |
+| An untrusted repository cannot choose your endpoint, provider or key | Project configuration cannot set `endpoint` or `providers`, change the selected provider, or use `{env:}` without `ask /trust`; trust records without provider authorization must be renewed before provider changes take effect |
+| An invalid project model selection does not silently reroute requests | Both interfaces honor the saved `/model` selection unless `--model` or `ASK_MODEL` overrides it. An unreadable, invalid or rerouted selection blocks requests instead of falling back; local inspection still works |
 
 ### Differences between the interfaces
 
@@ -35,8 +36,8 @@ will *not* do.
 | --- | --- | --- |
 | Runtime/subprocesses | Node.js runtime spawns only hardened Git commands; shell completion and development/release tooling have their own executable dependencies | Node.js launcher also spawns Bun with isolated runtime configuration; the TUI uses native OpenTUI dependencies and shared Git helpers |
 | Attachment selection | Explicit references and `-f`; references can use the CLI's search resolution | Typed and pasted mentions must name an existing path or glob; search and attachment popups are local user actions |
-| Request inspection | `--dry-run` prints the exact JSON body; `--show-context` lists inputs without calling the API | Context/sidebar controls show selections; these CLI payload-preview flags are not TUI features |
-| Conversation storage | Disk-backed sessions for interactive runs or explicit `--session` | Temporary until `/switch <name>` selects a shared thread or `/new` creates one |
+| Request inspection | `--dry-run` prints the exact JSON body to stdout and the provider and redacted destination to stderr; `--show-context` lists inputs without calling the API | Context/sidebar controls show selections; these CLI payload-preview flags are not TUI features |
+| Conversation storage | Disk-backed sessions for interactive runs or explicit `--session` | Shared disk-backed thread by default; `--no-session` or `ASK_SESSION=0` starts temporary |
 | Edit authorization | Explicit `/write <path>` or `/create <path>` invocation; `/diff` previews without writing | Model may propose edits to any eligible current attachment; explicit per-file review and apply are required |
 | Git undo requirement | `/write` requires a clean tracked file and local undo blob unless `--force` | Reviewed edits may replace dirty or untracked files without a Git undo copy |
 | Clipboard | No application clipboard read/write commands | Explicit user-triggered clipboard integration, described below |
@@ -48,9 +49,10 @@ management commands do not call the model.
 
 ### What it does not protect against
 
-- **Data egress is the point.** Anything you attach reaches the configured
-  endpoint. Check your provider's retention and training terms, and prefer an
-  endpoint your organisation already approves via `OPENAI_BASE_URL`.
+- **Data egress is the point.** Anything you attach reaches the selected
+  endpoint. Switching providers does not clear a thread; later requests can send
+  its history and attachments to the new provider. Use only endpoints your
+  organisation approves and check their retention and training terms.
 - **Prompt injection in attached files.** Terminal control sequences are
   sanitised for display, but the model can still produce misleading advice or
   unsafe code. Treat a review of untrusted code as untrusted output, and never
@@ -257,8 +259,9 @@ Sessions do not change the one-logical-completion policy or enable model tools.
 
 `ask-tui` retains resolved file/folder selections and re-reads their current contents
 for each submission. Contents are appended after the user message; prior file
-contents are not duplicated in history. Temporary conversations stay in memory;
-`/switch <name>` and `/new [name]` opt into the shared CLI store. Named threads save the current
+contents are not duplicated in history. The TUI uses the shared CLI store by default.
+With `--no-session` or `ASK_SESSION=0`, the chat stays in memory until `/switch <name>`
+or `/new [name]` selects a saved thread. Named threads save the current
 file, exclusion, and skill selection; restoring a thread never reactivates an edit.
 
 `/clear` clears history, pending edits, usage counters and the visible transcript
@@ -276,8 +279,29 @@ input; it never changes provider settings. Without it, history has a default cap
 
 ### Other persistent state and saved preferences
 
-Sessions are not the only writes: explicit file edits, CLI project-trust records,
-CLI completion installation and TUI theme preferences also write local data.
+Sessions are not the only writes: explicit file edits, CLI project-trust and
+model-selection records, CLI completion installation and TUI theme preferences
+also write local data.
+
+`ask /model <name>` writes `model-selections/<project-hash>.json` under the
+state directory (`ASK_STATE_DIR`, otherwise `$XDG_STATE_HOME/ask` or
+`~/.local/state/ask`). It uses an atomic rename, creates files with mode `0600`
+and directories with mode `0700`, and saves only the selection ID and its
+provider ID (or `null` for the legacy endpoint), not the URL, credentials or
+thread data. State-directory environment overrides must be absolute; keep the
+directory under your control, outside untrusted repositories. Relative state paths
+are ignored with a warning for model selection and do not block ordinary runs.
+If Git root detection is unavailable, Ask checks for a saved selection in the
+current directory and then its ancestors without loading their configuration.
+The search stops at a `.git` entry, including a worktree file. An inherited
+selection is always announced, even with `--quiet`.
+A missing record is normal, but unreadable, invalid, or rerouted records block
+requests unless `--model` or `ASK_MODEL` explicitly selects a model. A thread
+command combined with request input is refused before it modifies history;
+standalone thread commands can still run locally.
+The saved record pins a provider ID, not its URL: changes to trusted provider
+settings still take effect. `/model` listing and switching make no network
+requests. Switching inside `ask-tui` changes only that running chat.
 
 Confirming `/theme` is the only way `ask-tui` writes configuration (previews do
 not). It writes only the user's global `tui.json` or `tui.jsonc`, never a project
@@ -425,15 +449,26 @@ settings, not to import them.
 
 **Project layers are untrusted by default.** They are written by whoever wrote
 the repository, so until the user runs `ask /trust` they cannot set `endpoint`
-(URL, key, organisation, project): otherwise a cloned repository could send your
+(URL, key, organisation, project), define or change `providers`, or select a
+model that switches providers. Otherwise a cloned repository could send your
 attachments, history and key to its own server, or supply its own key so your
 requests go to an account it can read. Nor can they use `{env:NAME}`, which
 would copy any secret in your environment into a request. Ignored settings are
-named on stderr (in the TUI, in the transcript). Trust is stored in the state
-directory as a SHA-256 of the project's config file paths and contents, so a
-modified or added file needs trusting again. Project layers can still set the
-model, system prompt and similar preferences; like attached files, those are
-content the repository chose, and `--show-config` shows where each came from.
+named on stderr (in the TUI, in the transcript). `trust.json` is stored in the
+state directory and records a SHA-256 of the project's config file paths and
+contents, so a modified or added file needs trusting again. `ASK_STATE_DIR` and
+`XDG_STATE_HOME` must be absolute when used for project trust. Keep trust state
+outside untrusted checkouts. Ask refuses symlinked trust files and state
+directories and, on POSIX, refuses either if owned by another user or writable
+by group or other users. A refused record does not grant trust. An explicit
+`ask /trust` can rebuild a corrupt store only if the file and location pass
+those checks; other projects must then be trusted again. Old trust
+records still permit legacy settings but do not grant provider authorization;
+rerun `ask /trust` to enable provider configuration or switching. Project layers
+without provider authorization can still set the model on the same route,
+system prompt and similar preferences. Like attached
+files, those are content the repository chose, and `--show-config` shows where
+each came from.
 
 **Instructions are announced and contained.** `AGENTS.md` files and
 `instructions` entries are added to the system prompt, so they change what the
@@ -446,13 +481,18 @@ like names and binary files are skipped, sizes are capped, and a missing file is
 reported rather than replaced by a ranked search match. `--no-instructions`
 skips them all.
 
-**Keys stay with their endpoint.** If a layer changes `endpoint.url` without
-setting `apiKey` (or organisation/project), the lower layer's values are dropped
-rather than sent to the new URL. A `--base-url` flag is explicit and keeps the
-effective key. `OPENAI_*` exports are only defaults, below every config file,
-because other tools use the same names.
-This pairing also applies when `endpoint.url: null` resets a foreign URL to the
-default endpoint: credentials for that foreign destination are dropped.
+**Keys stay with their configured endpoint.** Named providers use their own
+`settings.baseURL` and `settings.apiKey`; they don't inherit legacy `endpoint`
+settings or `OPENAI_*` defaults. In a config layer, changing a named provider's
+URL drops its inherited key unless that layer supplies one. Changing the legacy
+`endpoint.url` likewise drops inherited endpoint credentials not supplied by that
+layer, including when `endpoint.url: null` returns to the default OpenAI URL.
+`OPENAI_*` exports are low-priority defaults for the legacy endpoint only.
+Explicit `--base-url` and `--api-key` flags override the selected connection.
+When `--base-url` changes the destination, inherited credentials are dropped;
+an explicit `--api-key` is required for a changed non-loopback destination. This
+also applies to saved provider selections. The TUI refuses to carry either
+launch override across providers during an in-app switch.
 
 **Files must be private to you.** Config files that every user can write, or
 that another user (other than root) owns, are not read, and the refusal is
@@ -464,8 +504,10 @@ naming the file and setting; unknown settings are reported and ignored.
 Both request paths refuse a non-loopback `http://` endpoint before creating the
 API client. HTTPS and recognised loopback HTTP endpoints are allowed.
 `--allow-insecure-http` explicitly opts a single invocation into cleartext
-transport, and is not a config setting. The CLI's `--dry-run` and `--show-context`
-flags provide offline previews without sending a request.
+transport, and is not a config setting. In the TUI it applies only to the exact
+remote HTTP URL selected at startup. The CLI's `--dry-run` and `--show-context`
+flags provide offline previews without sending a request. Dry-run destination
+output strips user info, query strings and fragments and does not print API keys.
 
 The key is only ever sent to the configured endpoint as an `Authorization`
 header, is never logged, and never appears in `--dry-run` or `--json` output.

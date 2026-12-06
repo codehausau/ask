@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 
 import {
-  ConfigFileError, describeSettings, flagLayer, loadSettings, parseJsonc, saveGlobalSetting, schemaUrl, setTopLevelKey,
-  trustProject, untrustProject,
+  ConfigFileError, describeSettings, flagLayer, loadModelSelection, loadSettings, modelChoices, parseJsonc, resolveModel,
+  saveGlobalSetting, saveModelSelection, schemaUrl, selectModel, setTopLevelKey, trustFile, trustProject, untrustProject,
 } from "../src/config.ts";
 
 /** A sandbox with separate global, custom and project directories (not a Git repo). */
@@ -25,6 +25,146 @@ async function sandbox(t: TestContext) {
   };
   return { base, global, custom, project, env, write };
 }
+
+test("saved selections distinguish missing state from invalid or unsafe state", async (t) => {
+  const { project, env, write } = await sandbox(t);
+  const options = { cwd: project, env };
+  const loaded = await loadSettings(options);
+  assert.equal(await loadModelSelection(loaded, env), loaded);
+  await saveModelSelection(selectModel(loaded, "local/qwen"), env);
+  assert.equal((await loadModelSelection(loaded, env)).settings.model, "local/qwen");
+
+  const named = await loadSettings({ ...options, env: { ...env, ASK_CONFIG_CONTENT: '{"providers":{"local":{}}}' } });
+  await assert.rejects(loadModelSelection(named, env), /was saved for the legacy endpoint but now selects provider local/);
+  const dir = path.join(env["ASK_STATE_DIR"]!, "model-selections");
+  const file = path.join(dir, (await readdir(dir))[0]!);
+  await write(file, 'invalid private-content-marker');
+  await assert.rejects(loadModelSelection(loaded, env), (error: unknown) =>
+    error instanceof ConfigFileError && /invalid JSON.*Refusing to fall back/.test(error.message) && !error.message.includes("private-content-marker"));
+  await write(file, { model: "local/qwen" });
+  await assert.rejects(loadModelSelection(loaded, env), /invalid model or provider record/);
+  if (process.platform !== "win32") {
+    await chmod(file, 0o666);
+    await assert.rejects(loadModelSelection(loaded, env), /writable by every user/);
+    await rm(file);
+    await symlink(path.join(dir, "missing.json"), file);
+    await assert.rejects(loadModelSelection(loaded, env), /symbolic links are not allowed/);
+  }
+});
+
+test("project trust only uses absolute state overrides", async (t) => {
+  const { base, project, env, write } = await sandbox(t);
+  await write(path.join(project, "ask.json"), { endpoint: { url: "https://project.test/v1" } });
+  for (const variable of ["ASK_STATE_DIR", "XDG_STATE_HOME"]) {
+    const root = path.join(base, variable);
+    const absolute = { ...env, ASK_STATE_DIR: undefined, [variable]: root };
+    await trustProject(project, absolute);
+    assert.equal((await loadSettings({ cwd: project, env: absolute })).settings.endpoint.url, "https://project.test/v1");
+
+    const relative = { ...absolute, [variable]: path.relative(process.cwd(), root) };
+    const loaded = await loadSettings({ cwd: project, env: relative });
+    const diagnostic = new RegExp(`${variable} must be absolute to use project trust`);
+    assert.equal(loaded.settings.endpoint.url, undefined);
+    assert.match(loaded.notes.join("\n"), diagnostic);
+    await assert.rejects(trustProject(project, relative), diagnostic);
+    await assert.rejects(untrustProject(project, relative), diagnostic);
+  }
+});
+
+test("saved models are found from subdirectories without changing config scope", async (t) => {
+  const { global, project, env, write } = await sandbox(t);
+  const child = path.join(project, "one", "two");
+  await mkdir(child, { recursive: true });
+  const file = path.join(global, "ask.json");
+  await write(file, { providers: { local: { settings: { baseURL: "http://localhost:1234/v1" } } } });
+  await write(path.join(project, "ask.json"), { system: "parent config" });
+  await saveModelSelection(selectModel(await loadSettings({ cwd: project, env }), "local/qwen"), env);
+  const config = await loadSettings({ cwd: child, env });
+  const pinned = await loadModelSelection(config, env);
+  assert.equal(pinned.projectRoot, child);
+  assert.equal(pinned.settings.system, undefined);
+  assert.equal(pinned.settings.model, "local/qwen");
+  assert.match(pinned.notes.join("\n"), /using saved model selection from .*no Git root detected/);
+  await saveModelSelection(selectModel(config, "local/child"), env);
+  assert.equal((await loadModelSelection(config, env)).settings.model, "local/child");
+
+  await write(file, {});
+  const stale = await loadModelSelection(await loadSettings({ cwd: child, env }), env, true);
+  assert.match(describeSettings(stale), /Model selection unavailable:.*local\/child/);
+  assert.throws(() => resolveModel(stale), /Refusing to fall back/);
+});
+
+test("saved models cannot cross a .git boundary when no Git root is detected", async (t) => {
+  const { project, env } = await sandbox(t);
+  await saveModelSelection(selectModel(await loadSettings({ cwd: project, env }), "outside"), env);
+  for (const entry of ["directory", "file"]) {
+    const repo = path.join(project, entry);
+    const child = path.join(repo, "child");
+    await mkdir(child, { recursive: true });
+    // Load the cwd-scoped config before creating the marker, independent of Git version.
+    const config = await loadSettings({ cwd: child, env });
+    const rootConfig = await loadSettings({ cwd: repo, env });
+    const marker = path.join(repo, ".git");
+    if (entry === "directory") await mkdir(marker);
+    else await writeFile(marker, "gitdir: ../metadata\n");
+    assert.equal(await loadModelSelection(config, env), config);
+    await saveModelSelection(selectModel(rootConfig, "inside"), env);
+    assert.equal((await loadModelSelection(config, env)).settings.model, "inside");
+  }
+});
+
+test("explicit trust rebuilds a corrupt safe store, but not an unsupported version", async (t) => {
+  const { project, env, write } = await sandbox(t);
+  await write(path.join(project, "ask.json"), { endpoint: { url: "https://project.test/v1" } });
+  await trustProject(project, env);
+  await write(trustFile(env), "{");
+  const before = await loadSettings({ cwd: project, env });
+  assert.equal(before.settings.endpoint.url, undefined);
+  assert.match(before.notes.join("\n"), /invalid JSON/);
+  assert.equal((await trustProject(project, env)).rebuilt, true);
+  assert.equal((await loadSettings({ cwd: project, env })).settings.endpoint.url, "https://project.test/v1");
+  await write(trustFile(env), { version: 2, projects: {} });
+  await assert.rejects(trustProject(project, env), /unsupported trust store version/);
+});
+
+test("project trust refuses unsafe records and state directories", { skip: process.platform === "win32" }, async (t) => {
+  const { project, env, write } = await sandbox(t);
+  await write(path.join(project, "ask.json"), { endpoint: { url: "https://project.test/v1" } });
+  await trustProject(project, env);
+  const file = trustFile(env);
+  const dir = path.dirname(file);
+  const refused = async (reason: RegExp) => {
+    const loaded = await loadSettings({ cwd: project, env });
+    assert.equal(loaded.settings.endpoint.url, undefined);
+    assert.match(loaded.notes.join("\n"), reason);
+    await assert.rejects(trustProject(project, env), reason);
+  };
+
+  await chmod(file, 0o660);
+  await refused(/not reading .*trust\.json: writable by group or other users/);
+  await chmod(file, 0o600);
+  if (process.getuid?.() === 0) {
+    await chown(file, 65534, 65534);
+    await refused(/trust\.json: owned by another user/);
+    await chown(file, 0, 0);
+  }
+  await chmod(dir, 0o770);
+  await refused(/unsafe project trust state directory: writable by group or other users/);
+  await chmod(dir, 0o700);
+
+  const realFile = `${file}.real`;
+  await rename(file, realFile);
+  await symlink(realFile, file);
+  await refused(/trust\.json: symbolic links are not allowed/);
+  await rm(file);
+  await rename(realFile, file);
+  assert.equal((await loadSettings({ cwd: project, env })).settings.endpoint.url, "https://project.test/v1");
+
+  const realDir = `${dir}.real`;
+  await rename(dir, realDir);
+  await symlink(realDir, dir);
+  await refused(/unsafe project trust state directory: state directory is not a real directory/);
+});
 
 test("JSONC accepts comments and trailing commas, leaving strings untouched", () => {
   assert.deepEqual(parseJsonc(`{
@@ -177,6 +317,128 @@ test("OPENAI_* exports are only defaults: the user's config can replace them", a
   assert.equal(sources.get("endpoint.apiKey"), "global ask.json");
 });
 
+test("named provider settings merge by ID without inheriting the legacy endpoint", async (t) => {
+  const { global, custom, project, env, write } = await sandbox(t);
+  Object.assign(env, {
+    OPENAI_BASE_URL: "https://legacy.test/v1", OPENAI_API_KEY: "legacy-key", OPENAI_ORG_ID: "legacy-org",
+    ACME_API_KEY: "acme-key",
+  });
+  await write(path.join(global, "ask.json"), {
+    model: "acme/org/muse",
+    providers: { acme: {
+      name: "Acme", settings: { baseURL: "https://acme.test/v1", apiKey: "{env:ACME_API_KEY}" },
+      models: { "org/muse": { name: "Old Name" }, obsolete: {} },
+    } },
+  });
+  await write(path.join(custom, "ask.json"), {
+    providers: { acme: { settings: { apiKey: "{env:UNSET_KEY}" }, models: { "org/muse": { name: "Muse" }, obsolete: null } } },
+  });
+  const options = { cwd: project, env, configDir: custom };
+  const loaded = await loadSettings(options);
+  assert.deepEqual(resolveModel(loaded), {
+    model: "org/muse", label: "Acme / Muse", contextWindow: undefined,
+    endpoint: { url: "https://acme.test/v1", apiKey: "acme-key" },
+    apiKeySetting: "providers.acme.settings.apiKey",
+    provider: "acme",
+  });
+  assert.equal(loaded.settings.providers["acme"]?.models?.["obsolete"], undefined);
+  assert.deepEqual(modelChoices(loaded, undefined, env), [{ id: "acme/org/muse", label: "Acme / Muse", name: "Muse" }]);
+  assert.match(describeSettings(loaded), /providers\.acme\.settings\.apiKey = \(set\)  \(global ask\.json\)/);
+  assert.doesNotMatch(describeSettings(loaded), /acme-key|legacy-key/);
+
+  env["ASK_MODEL"] = "org/legacy";
+  const legacy = resolveModel(await loadSettings(options));
+  assert.equal(legacy.model, "org/legacy");
+  assert.deepEqual(legacy.endpoint, { url: "https://legacy.test/v1", apiKey: "legacy-key", organization: "legacy-org" });
+  const flags = flagLayer([
+    ["--model", "acme/org/muse", ["model"]], ["--base-url", "https://flag.test/v1", ["endpoint", "url"]],
+    ["--api-key", "flag-key", ["endpoint", "apiKey"]],
+  ]);
+  assert.deepEqual(resolveModel(await loadSettings({ ...options, flags })).endpoint, { url: "https://flag.test/v1", apiKey: "flag-key" });
+
+  delete env["ASK_MODEL"];
+  await write(path.join(custom, "ask.json"), { providers: { acme: { settings: { baseUrl: "https://moved.test/v1" } } } });
+  const moved = await loadSettings(options);
+  assert.deepEqual(resolveModel(moved).endpoint, { url: "https://moved.test/v1" });
+  assert.match(moved.notes.join("\n"), /changes providers\.acme\.settings\.baseURL, so providers\.acme\.settings\.apiKey .* is not used/);
+
+  await write(path.join(custom, "ask.json"), { providers: { acme: { settings: { baseURL: null } } } });
+  const noUrl = await loadSettings(options);
+  assert.throws(() => resolveModel(noUrl), /set providers\.acme\.settings\.baseURL/);
+});
+
+test("project trust gates provider configuration and route changes", async (t) => {
+  const { global, project, env, write } = await sandbox(t);
+  env["PROJECT_KEY"] = "project-key";
+  await write(path.join(global, "ask.json"), { model: "personal/model", providers: {
+    personal: { settings: { baseURL: "https://personal.test/v1" } },
+  } });
+  const file = path.join(project, "ask.json");
+  await write(file, { model: "work/model", providers: {
+    work: { settings: { baseURL: "https://work.test/v1", apiKey: "{env:PROJECT_KEY}" } },
+  } });
+  const options = { cwd: project, env };
+  let loaded = await loadSettings(options);
+  assert.equal(loaded.settings.model, "personal/model");
+  assert.equal(loaded.settings.providers["work"], undefined);
+  assert.match(loaded.notes.join("\n"), /ignored providers[\s\S]*ignored model/);
+  assert.ok((await trustProject(project, env)).unlocks.some((item) => item.includes("providers")));
+  assert.deepEqual(resolveModel(await loadSettings(options)).endpoint, { url: "https://work.test/v1", apiKey: "project-key" });
+
+  await write(file, { model: "bare-model" });
+  assert.equal((await loadSettings(options)).settings.model, "personal/model", "cannot switch back to the legacy endpoint either");
+  await write(file, { model: "personal/other-model" });
+  loaded = await loadSettings(options);
+  assert.equal(loaded.settings.model, "personal/other-model", "may change the model on the same route");
+});
+
+test("provider and model entries are validated as keyed objects", async (t) => {
+  const { project, env } = await sandbox(t);
+  for (const [config, expected] of [
+    ['{"providers":{"__proto__":{}}}', /invalid ID in providers\.__proto__/],
+    ['{"providers":{"acme":{"models":{"m":true}}}}', /providers\.acme\.models\.m must be a JSON object/],
+    ['{"providers":{"acme":{"settings":{"apiKey":1}}}}', /providers\.acme\.settings\.apiKey must be a string/],
+    ['{"providers":{"acme":{"models":{"m":{"modelID":1}}}}}', /models\.m\.modelID must be a string/],
+    ['{"providers":{"acme":{"models":{"m":{"limit":{"context":0}}}}}}', /models\.m\.limit\.context must be a positive integer/],
+    ['{"providers":{"acme":{"models":{"m":{"disabled":"true"}}}}}', /models\.m\.disabled must be true or false/],
+  ] as const) {
+    await assert.rejects(loadSettings({ cwd: project, env: { ...env, ASK_CONFIG_CONTENT: config } }), expected);
+  }
+});
+
+test("model settings supply a wire ID and default context window, and can disable selection", async (t) => {
+  const { global, custom, project, env, write } = await sandbox(t);
+  await write(path.join(global, "ask.json"), {
+    model: "acme/fast",
+    providers: { acme: {
+      settings: { baseURL: "https://acme.test/v1" },
+      models: { fast: { modelID: "vendor/fast-v2", limit: { context: 32768 }, disabled: true } },
+    } },
+  });
+  const options = { interface: "tui" as const, cwd: project, env, configDir: custom };
+  const disabled = await loadSettings(options);
+  assert.throws(() => resolveModel(disabled), /model acme\/fast is disabled/);
+  const explicit = await loadSettings({ ...options, flags: flagLayer([["--model", "acme/fast", ["model"]]]) });
+  assert.equal(resolveModel(explicit).model, "vendor/fast-v2");
+  const fromEnv = await loadSettings({ ...options, env: { ...env, ASK_MODEL: "acme/fast" } });
+  assert.equal(resolveModel(fromEnv).model, "vendor/fast-v2");
+  await write(path.join(custom, "ask.json"), { providers: { acme: { models: { fast: { disabled: false } } } } });
+  const route = resolveModel(await loadSettings(options));
+  assert.equal(route.model, "vendor/fast-v2");
+  assert.equal(route.label, "acme / fast");
+  assert.equal(route.contextWindow, 32768);
+
+  await write(path.join(global, "tui.json"), { contextWindow: 16384 });
+  assert.equal(resolveModel(await loadSettings(options)).contextWindow, 16384);
+  env["ASK_CONTEXT_WINDOW"] = "8192";
+  assert.equal(resolveModel(await loadSettings(options)).contextWindow, 8192);
+  const flags = flagLayer([["--context-window", "4096", ["tui", "contextWindow"]]]);
+  assert.equal(resolveModel(await loadSettings({ ...options, flags })).contextWindow, 4096);
+
+  await write(path.join(custom, "ask.json"), { providers: { acme: { models: { fast: { disabled: null, modelID: null } } } } });
+  assert.equal(resolveModel(await loadSettings(options)).model, "fast");
+});
+
 test("an untrusted project cannot set the endpoint or use {env:}; trust allows both until the files change", async (t) => {
   const { project, env, write } = await sandbox(t);
   env["OPENAI_API_KEY"] = "user-key";
@@ -216,7 +478,7 @@ test("an untrusted project cannot set the endpoint or use {env:}; trust allows b
   await assert.rejects(trustProject(project, env), /no project config/);
 });
 
-test("a layer that moves the endpoint does not inherit another endpoint's key, except from a flag", async (t) => {
+test("a layer or flag that moves the endpoint does not inherit another endpoint's credentials", async (t) => {
   const { global, custom, project, env, write } = await sandbox(t);
   await write(path.join(global, "ask.json"), { endpoint: { url: "https://personal.test/v1", apiKey: "personal-key", organization: "org" } });
   await write(path.join(custom, "ask.json"), { endpoint: { url: "https://work.test/v1" } });
@@ -229,7 +491,34 @@ test("a layer that moves the endpoint does not inherit another endpoint's key, e
   assert.equal(same.settings.endpoint.apiKey, "personal-key", "the same URL keeps its key");
 
   const flagged = await loadSettings({ cwd: project, env, flags: flagLayer([["--base-url", "https://other.test/v1", ["endpoint", "url"]]]) });
-  assert.equal(flagged.settings.endpoint.apiKey, "personal-key", "an explicit --base-url uses the effective key");
+  assert.deepEqual(flagged.settings.endpoint, { url: "https://other.test/v1" });
+  assert.equal(resolveModel(flagged).retargeted, true);
+  const sameFlag = await loadSettings({ cwd: project, env, flags: flagLayer([["--base-url", "https://personal.test/v1", ["endpoint", "url"]]]) });
+  assert.equal(resolveModel(sameFlag).endpoint.apiKey, "personal-key");
+});
+
+test("pre-provider trust preserves legacy permissions but does not authorize providers or route switches", async (t) => {
+  const { global, project, env, write } = await sandbox(t);
+  env["PROJECT_KEY"] = "legacy-project-key";
+  await write(path.join(global, "ask.json"), { model: "legacy", providers: { personal: { settings: { baseURL: "https://personal.test/v1" } } } });
+  await write(path.join(project, "ask.json"), {
+    endpoint: { url: "https://legacy.test/v1", apiKey: "{env:PROJECT_KEY}" },
+    providers: { personal: { settings: { baseURL: "https://project.test/v1", apiKey: "{env:PROJECT_KEY}" } } },
+    model: "personal/model",
+  });
+  const { root } = await trustProject(project, env);
+  const store = JSON.parse(await readFile(trustFile(env), "utf8"));
+  delete store.projects[root].providerTrustVersion;
+  await write(trustFile(env), store);
+
+  const options = { cwd: project, env };
+  const oldTrust = await loadSettings(options);
+  assert.equal(oldTrust.settings.model, "legacy");
+  assert.equal(oldTrust.settings.endpoint.apiKey, "legacy-project-key");
+  assert.equal(oldTrust.settings.providers["personal"]?.settings?.baseURL, "https://personal.test/v1");
+  assert.match(oldTrust.notes.join("\n"), /ignored providers.*ask \/trust again[\s\S]*ignored model.*ask \/trust again/);
+  await trustProject(project, env);
+  assert.deepEqual(resolveModel(await loadSettings(options)).endpoint, { url: "https://project.test/v1", apiKey: "legacy-project-key" });
 });
 
 test("files are validated: types, unknown keys, misplaced sections, duplicates and permissions", async (t) => {

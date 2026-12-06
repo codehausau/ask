@@ -90,7 +90,7 @@ chmod 600 ~/.config/ask/ask.jsonc
 
 | File | Holds |
 | --- | --- |
-| `ask.json` or `ask.jsonc` | common settings: `endpoint` (`url`, `apiKey`, `organization`, `project`), `model`, `system`, `temperature`, `maxTokens`, `timeout` (seconds), `instructions` |
+| `ask.json` or `ask.jsonc` | common settings: `providers`, `model`, `endpoint` (`url`, `apiKey`, `organization`, `project`), `system`, `temperature`, `maxTokens`, `timeout` (seconds), `instructions` |
 | `cli.json` or `cli.jsonc` | CLI settings: `sessionMaxTokens`, `sessionTtlMinutes` (0 never expires), `next`, `spinner` (`"auto"`, `"off"` or `"ascii"`) |
 | `tui.json` or `tui.jsonc` | TUI settings: `theme`, `contextWindow`, `mouse` |
 | `AGENTS.md` | personal instructions by default; project instructions require `--project-instructions` in the CLI |
@@ -109,8 +109,74 @@ chmod 600 ~/.config/ask/ask.jsonc
 
 Objects merge key by key, other values are replaced, and `null` removes a lower
 layer's value (for example `"system": null`). An empty string means "not set".
-`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_ORG_ID` and `OPENAI_PROJECT_ID` are
-used only when no layer sets the endpoint: other tools use those names too.
+
+**Models and providers.** Use `provider/model` in `ask.json(c)` to select a
+named OpenAI-compatible provider. For example:
+
+```jsonc
+{
+  "model": "acme/muse-glimmer-30b",
+  "providers": {
+    "acme": {
+      "name": "Acme",
+      "settings": {
+        "baseURL": "https://llm.acme.example/v1",
+        "apiKey": "{env:ACME_API_KEY}",
+      },
+      "models": {
+        "muse-glimmer-30b": {
+          "name": "Muse Glimmer 30B",
+          "modelID": "muse/glimmer-30b-v2",
+          "limit": { "context": 32768 },
+        },
+        "muse-glimmer-7b": { "disabled": true },
+      },
+    },
+  },
+}
+```
+
+- `--model` overrides `ASK_MODEL`, which overrides `model` in the config.
+  Both overrides accept `provider/model`. `ASK_MODELS` is a separate,
+  whitespace-separated list of extra choices for shell completion and `/model`;
+  it doesn't set the default or restrict which models you can use.
+- If the prefix before the first `/` matches a configured provider, Ask looks
+  up the rest in `models`. `modelID` sets the ID sent to the provider; if unset,
+  Ask sends the selection key unchanged. Unlisted model IDs still work. Provider
+  and model entries merge by key.
+- `limit.context` sets the selected model's default TUI context window in
+  tokens. `tui.contextWindow`, `ASK_CONTEXT_WINDOW`, and `--context-window`
+  override it. A model marked `disabled: true` cannot be the config default,
+  but `ASK_MODEL`, `--model`, and `/model <name>` can still select it. Set `disabled: false` to
+  re-enable it in a higher layer.
+- Otherwise Ask sends the whole model ID unchanged to the legacy `endpoint`, so
+  bare IDs and existing IDs like `org/model` still work. The default is
+  `gpt-4o-mini`. `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_ORG_ID`, and
+  `OPENAI_PROJECT_ID` remain low-priority defaults for that endpoint only.
+- Named providers do not inherit `endpoint` or `OPENAI_*`. Export the variable
+  referenced in `settings.apiKey` (e.g. `ACME_API_KEY`). If a config layer changes
+  a provider's `baseURL`, it must also supply the key there rather than inherit
+  the previous URL's key. `baseUrl` is accepted as an alias for `baseURL`.
+  `--base-url` and `--api-key` explicitly override the selected connection.
+  Changing the URL with `--base-url` drops inherited credentials. Pass
+  `--api-key` for a new non-loopback URL, or keep the key off the command line:
+  for the legacy endpoint, set both `OPENAI_BASE_URL` and `OPENAI_API_KEY` in the
+  environment and omit `--base-url`. For a named provider, set `settings.baseURL`
+  and reference an exported variable in `settings.apiKey`.
+
+`ask /model` lists locally known models (no provider discovery). `ask /model
+<name>` saves a selection for this project without making a request. The saved
+selection overrides the config default in both `ask` and `ask-tui`, but `--model`
+and `ASK_MODEL` still win. When Git root detection is unavailable, the nearest
+saved selection at or above the current directory is used without loading any
+parent config or crossing a `.git` boundary. Ask reports inheritance even with
+`--quiet`. An invalid, unreadable, or rerouted selection blocks requests,
+not inspection (`--show-config`, `/model`, or `/sessions`). Use an explicit
+override for one run or `ask /model <name>` to replace it. Relative state paths
+can still be used for session data, but Ask warns and ignores them for saved
+selections. In `ask-tui`, `/model` opens a searchable picker
+and `/model <name>` switches directly, keeping the conversation and changing the
+model for this run only.
 
 **Instructions.** The one-shot CLI loads user-selected global and `--config`
 instruction files by default. Repository-selected instructions—the project
@@ -171,7 +237,8 @@ explicitly and print their settings without making a request.
 `ask.json` could otherwise send your files and key to its own server, or use
 `{env:GITHUB_TOKEN}` to copy a secret into a request. Until you trust it, a
 project's config may set preferences (model, system prompt, timeouts, TUI
-settings) but its `endpoint` and any `{env:}` values are ignored, with a note
+settings) but cannot switch providers. Its `endpoint`, `providers`, and any
+`{env:}` values are ignored, with a note
 naming each. Review the files, then:
 
 ```bash
@@ -180,14 +247,22 @@ ask /untrust    # withdraws it
 ```
 
 Trust is stored with a hash of the files, so any change (say, after `git pull`)
-needs `ask /trust` again.
+needs `ask /trust` again. Trust records made before provider authorization was
+added still cover legacy settings, but require `ask /trust` again to configure
+or switch providers. Keep `trust.json` in a user-owned state directory outside
+untrusted checkouts. `ASK_STATE_DIR` and `XDG_STATE_HOME` must be absolute for
+project trust, and on POSIX neither the file nor its state directory may be
+group- or world-writable (`chmod go-w` removes those permissions). If the state
+directory is a symlink, set `ASK_STATE_DIR` to its real absolute path. `ask /trust`
+can rebuild a corrupt store at a safe location, but other projects must be
+trusted again. Unsafe files must be fixed or moved aside first.
 
 **Safety checks.** A config file that every user can write, or that another
 user owns, is not read, and that is always reported. Wrong types are errors that
 name the file and setting; unknown settings are reported and ignored. If a layer
 changes `endpoint.url` without setting `apiKey`, a lower layer's key is not
-reused, so a key never follows a URL chosen somewhere else (`--base-url` on the
-command line is the exception: it keeps the effective key). Resetting the URL
+reused. A `--base-url` pointing somewhere else also drops inherited credentials,
+including those from a saved provider selection. Resetting the URL
 with `null` also drops foreign credentials when returning to the default OpenAI
 endpoint. `ask.json` and `ask.jsonc` are treated as credential files and excluded
 from attachments and automatic instructions, including through symlinks. The
@@ -529,7 +604,7 @@ when Git cannot verify the undo copy.
 | `--all-matches` | attach every search match instead of the single best one |
 | `--include-secrets` | stop skipping `.env`, `ask.json(c)`, `*.pem`, key-ish files |
 | `--show-context` | list attachments and exit |
-| `--dry-run` | print the request JSON and exit |
+| `--dry-run` | print the exact request JSON to stdout and the provider and redacted destination to stderr, even with `--quiet`; make no request |
 | `--json` | machine-readable result (text, usage, attachments) |
 | `-q, --quiet` | drop the stderr footer |
 | `--raw` | skip Markdown rendering; terminal control sanitisation still applies on a TTY |
@@ -1012,8 +1087,9 @@ $ ask /compact
   an explicit verb rather than something pruning does automatically.
 - **Files stay attached** — every ref from the compacted turns carries over, and
   is re-read from disk as usual.
-- **Lossy, so recoverable.** The pre-compaction thread is kept alongside as
-  `<id>.pre-compact.json`; `ask /new` removes both.
+- **Only model history is shortened.** The TUI can still display earlier turns
+  and summaries when reopening the thread. The latest pre-compaction snapshot
+  is also kept alongside as `<id>.pre-compact.json`.
 - **The summary is printed** so you can see what was kept, and the footer reports
   the before/after token count. If the summary is no smaller than the thread —
   which happens on short threads — it says so.

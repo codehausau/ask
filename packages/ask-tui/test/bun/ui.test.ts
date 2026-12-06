@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { createTestRenderer as createOpenTuiTestRenderer } from "@opentui/core/testing";
 import { BoxRenderable, TextRenderable, TextAttributes, parseColor, type ClipboardReadResult, type TextChunk, type Renderable } from "@opentui/core";
 import type { ChatClient, OneShotRequest } from "@codehaus-au/ask/internal/chat";
+import { appendTurn, applyCompaction, commitThread, readThread, resetSession, sessionBackupPath } from "@codehaus-au/ask/internal/session";
 import { TuiChat } from "../../src/chat.ts";
 import { mountChatUI, SIDEBAR_MIN_WIDTH, SIDEBAR_MIN_COLUMNS, CHAT_MIN_COLUMNS } from "../../src/ui.ts";
 import { ASK_PALETTE, themePalette } from "../../src/themes.ts";
@@ -19,6 +20,99 @@ function popupRows(picker: BoxRenderable): TextRenderable {
   assert.ok(rows instanceof TextRenderable);
   return rows;
 }
+
+test("/model opens a selector and switches using the highlighted model", async t => {
+  const client: ChatClient = { chat: { completions: { async create() { throw new Error("unexpected completion"); } } } };
+  const chat = new TuiChat(client, {
+    cwd: process.cwd(), model: "first", modelSelection: {
+      initial: "first", choices: () => [{ id: "first", label: "first" }, { id: "other/fast", label: "Other / Fast", name: "Fast" }],
+      async connect(id) {
+        assert.equal(id, "other/fast");
+        return { client, route: { model: "actual-fast", label: "Fast", contextWindow: 8192, endpoint: {}, apiKeySetting: "example" } };
+      },
+    },
+  });
+  const setup = await createTestRenderer({ width: 110, height: 45 });
+  t.after(() => setup.dispose());
+  const ui = mountChatUI(setup.renderer, chat, "First");
+  ui.input.setText("/model"); ui.input.gotoBufferEnd(); setup.mockInput.pressEnter();
+  await waitUntilIdle(ui); await setup.flush();
+  assert.equal(ui.picker.title, "Select model");
+  assert.match(setup.captureCharFrame(), /Fast \(other\/fast\)/);
+  assert.match(setup.captureCharFrame(), /✓ first/);
+  setup.mockInput.pressArrow("down"); setup.mockInput.pressEnter();
+  await waitUntilIdle(ui); await setup.flush();
+  assert.equal(ui.picker.visible, false);
+  assert.equal(chat.currentModel, "other/fast");
+  assert.match(setup.captureCharFrame(), /ask  \/  Fast/);
+});
+
+test("resuming a thread restores every History compacted divider in order", async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "ask-resume-compacted-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const env = { ASK_STATE_DIR: path.join(cwd, "state") };
+  const key = { scope: cwd, name: "work", env };
+  const turn = (question: string, answer: string) => ({ ...key, question, answer, refs: [] });
+  const first = applyCompaction(appendTurn(null, turn("first question", "first reply")), "first summary");
+  const second = applyCompaction(appendTurn(first, turn("second question", "second reply")), "second summary");
+  await commitThread(key, second, null, "select");
+  const client: ChatClient = { chat: { completions: { async create() { throw new Error("unexpected completion"); } } } };
+  const chat = await TuiChat.launch(client, { cwd, env });
+  const setup = await createTestRenderer({ width: 110, height: 45 });
+  t.after(() => setup.dispose());
+  mountChatUI(setup.renderer, chat, "stub");
+  await setup.flush();
+  const frame = setup.captureCharFrame();
+  assert.equal(frame.match(/History compacted/g)?.length, 2);
+  assert.match(frame, /first reply[\s\S]*History compacted[\s\S]*first summary[\s\S]*second reply[\s\S]*History compacted[\s\S]*second summary/);
+});
+
+test("resuming a thread shows saved attachments and exclusions before the first request", async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "ask-resume-selection-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const env = { ASK_STATE_DIR: path.join(cwd, "state") };
+  const requests: OneShotRequest[] = [];
+  const client: ChatClient = { chat: { completions: { async create(request) {
+    requests.push(request);
+    return { id: "test", object: "chat.completion", created: 0, model: "stub",
+      choices: [{ index: 0, finish_reason: "stop", logprobs: null,
+        message: { role: "assistant", content: "Answer", refusal: null } }],
+    };
+  } } } };
+  await mkdir(path.join(cwd, "src"));
+  await writeFile(path.join(cwd, "src", "excluded.ts"), "excluded contents");
+  await writeFile(path.join(cwd, "notes.txt"), "old contents");
+  const saved = new TuiChat(client, { cwd, env });
+  await saved.newThread("work");
+  await saved.attach("notes.txt");
+  await saved.attach("src");
+  await saved.detach("src/excluded.ts");
+
+  const chat = await TuiChat.launch(client, { cwd, env });
+  const setup = await createTestRenderer({ width: 140, height: 42, kittyKeyboard: true });
+  t.after(() => setup.dispose());
+  const ui = mountChatUI(setup.renderer, chat, "stub");
+  await setup.flush();
+  const frame = setup.captureCharFrame();
+  assert.match(frame, /Attachments: notes\.txt, src/);
+  assert.match(frame, /Excluded: src\/excluded\.ts/);
+  assert.match(frame, /Files referenced \(2\)/);
+  assert.match(frame, /• notes\.txt/);
+  assert.equal(requests.length, 0);
+  assert.deepEqual(chat.sessionStats.files, [], "saved reference paths are not collected files");
+
+  await writeFile(path.join(cwd, "notes.txt"), "updated contents");
+  ui.input.setText("Explain the notes"); ui.input.gotoBufferEnd(); setup.mockInput.pressEnter();
+  await waitUntilIdle(ui);
+  assert.equal(requests.length, 1);
+  const message = requests[0]?.messages.at(-1)?.content;
+  assert.match(String(message), /updated contents/);
+  assert.doesNotMatch(String(message), /excluded contents/);
+  ui.input.setText("/detach notes.txt"); ui.input.gotoBufferEnd(); setup.mockInput.pressEnter();
+  await waitUntilIdle(ui); await setup.flush();
+  assert.deepEqual(chat.attachmentPaths, ["src"]);
+  assert.match(setup.captureCharFrame(), /Files referenced \(0\)/, "a collected folder with only excluded files contributes zero files");
+});
 
 test("Up/Down recalls only active user prompts, restores the draft and never submits on recall", async t => {
   const cwd = await mkdtemp(path.join(tmpdir(), "ask-recall-"));
@@ -177,6 +271,132 @@ test("/switch browses saved project threads, cancels locally, and accepts an exa
   assert.equal(calls, 0);
 });
 
+test("/reset highlights the current thread, cancels with Esc, and checks the chosen row's revision", async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "ask-reset-picker-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const env = { ASK_STATE_DIR: path.join(cwd, "state") };
+  const client: ChatClient = { chat: { completions: { async create() { throw new Error("unexpected request"); } } } };
+  const chat = new TuiChat(client, { cwd, env });
+  await chat.newThread("work");
+  const other = { scope: cwd, name: "workshop", env };
+  const first = appendTurn(null, { ...other, question: "first", answer: "first reply", refs: [] });
+  const revision = await commitThread(other, first, null);
+  const setup = await createTestRenderer({ width: 110, height: 38, kittyKeyboard: true });
+  t.after(() => setup.dispose());
+  const ui = mountChatUI(setup.renderer, chat, "stub");
+  const enter = async () => { setup.mockInput.pressEnter(); await waitUntilIdle(ui); await setup.flush(); };
+  const command = async (text: string) => { ui.input.setText(text); ui.input.gotoBufferEnd(); await enter(); };
+  const names = async () => (await chat.listThreads()).map(thread => thread.name).sort();
+  await command("/reset");
+  assert.ok(ui.picker.visible);
+  assert.match(popupRows(ui.picker).chunks.map(c => c.text).join(""), /› work\s+0 turns · current/);
+  assert.deepEqual(await names(), ["work", "workshop"]);
+  setup.mockInput.pressEscape(); await setup.flush();
+  assert.equal(ui.picker.visible, false);
+  assert.deepEqual(await names(), ["work", "workshop"]);
+
+  await command("/reset works");
+  assert.deepEqual(await names(), ["work", "workshop"], "a typed prefix never deletes a longer name");
+  await command("/reset");
+  ui.input.setText("/reset work"); ui.input.gotoBufferEnd();
+  setup.mockInput.pressArrow("down");
+  await setup.flush();
+  const rows = () => popupRows(ui.picker).chunks.map(c => c.text).join("");
+  assert.match(rows(), /› workshop\s+1 turn\b/);
+  const updated = appendTurn(first, { ...other, question: "second", answer: "second reply", refs: [] });
+  await commitThread(other, updated, revision);
+  setup.mockInput.pressEnter({ meta: true }); await waitUntilIdle(ui); await setup.flush();
+  assert.deepEqual(await names(), ["work", "workshop"], "Alt+Enter must not submit the reset filter as a command");
+  assert.ok(ui.picker.visible);
+  ui.input.setText("/reset workshop"); ui.input.cursorOffset = 0; ui.input.insertText(" ");
+  await setup.flush();
+  assert.ok(ui.picker.visible, "editing the command prefix keeps the picker open");
+  assert.match(rows(), /› workshop\s+1 turn\b/, "the original revision is still displayed");
+  await enter();
+  assert.deepEqual((await readThread(other)).session?.turns, updated.turns);
+  assert.match(setup.captureCharFrame(), /Thread changed in another process; refresh the thread list/);
+  assert.equal(ui.input.plainText, "/reset", "retry must reopen the picker, not delete by name");
+
+  await enter();
+  setup.mockInput.pressArrow("down");
+  await setup.flush();
+  assert.match(rows(), /› workshop\s+2 turns/);
+  await enter();
+  assert.equal(chat.threadName, "work");
+  assert.deepEqual(await names(), ["work"]);
+
+  await command("/reset"); await enter();
+  assert.match(chat.threadName ?? "", /^thread-/);
+  assert.deepEqual(await names(), [chat.threadName]);
+});
+
+test("/reset preserves turns added to the current thread before the picker opens", async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "ask-reset-stale-thread-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const env = { ASK_STATE_DIR: path.join(cwd, "state") };
+  const client: ChatClient = { chat: { completions: { async create() { throw new Error("unexpected request"); } } } };
+  const chat = new TuiChat(client, { cwd, env });
+  await chat.newThread("work");
+  const key = { scope: cwd, name: "work", env };
+  const { session, revision } = await readThread(key);
+  const updated = appendTurn(session, { ...key, question: "unseen question", answer: "unseen reply", refs: [] });
+  await commitThread(key, updated, revision);
+
+  const setup = await createTestRenderer({ width: 110, height: 38, kittyKeyboard: true });
+  t.after(() => setup.dispose());
+  const ui = mountChatUI(setup.renderer, chat, "stub");
+  const enter = async () => { setup.mockInput.pressEnter(); await waitUntilIdle(ui); await setup.flush(); };
+  ui.input.setText("/reset"); ui.input.gotoBufferEnd();
+  await enter();
+  assert.match(popupRows(ui.picker).chunks.map(c => c.text).join(""), /› work\s+1 turn · current/);
+  await enter();
+
+  assert.deepEqual((await readThread(key)).session?.turns, updated.turns);
+  assert.equal(chat.threadName, "work");
+  assert.match(setup.captureCharFrame(), /Thread changed in another process/);
+});
+
+test("/reset requires navigation when the active saved thread is gone", async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "ask-reset-missing-thread-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const env = { ASK_STATE_DIR: path.join(cwd, "state") };
+  const client: ChatClient = { chat: { completions: { async create() { throw new Error("unexpected request"); } } } };
+  const chat = new TuiChat(client, { cwd, env });
+  await chat.newThread("work");
+  const other = { scope: cwd, name: "other", env };
+  const turn = appendTurn(null, { ...other, question: "question", answer: "reply", refs: [] });
+  const revision = await commitThread(other, turn, null);
+  await commitThread(other, applyCompaction(turn, "summary"), revision, "compact");
+  const before = await readThread(other);
+  const backup = await readFile(sessionBackupPath(other), "utf8");
+  assert.equal(await resetSession({ ...other, name: "work" }), true);
+
+  const setup = await createTestRenderer({ width: 110, height: 38, kittyKeyboard: true });
+  t.after(() => setup.dispose());
+  const ui = mountChatUI(setup.renderer, chat, "stub");
+  const enter = async () => { setup.mockInput.pressEnter(); await waitUntilIdle(ui); await setup.flush(); };
+  const rows = () => popupRows(ui.picker).chunks.map(c => c.text).join("");
+  ui.input.setText("/reset"); ui.input.gotoBufferEnd();
+  await enter();
+  assert.match(rows(), /Current thread work is no longer saved/);
+  assert.match(rows(), /other\s+1 turn/);
+  assert.doesNotMatch(rows(), /› other/);
+  await enter();
+  assert.ok(ui.picker.visible);
+  assert.deepEqual(await readThread(other), before);
+  assert.equal(await readFile(sessionBackupPath(other), "utf8"), backup);
+
+  ui.input.setText("/reset other"); ui.input.cursorOffset = 7;
+  await enter();
+  assert.deepEqual(await readThread(other), before, "filter text is not a confirmation");
+  setup.mockInput.pressArrow("down"); await setup.flush();
+  assert.match(rows(), /› other/);
+  await enter();
+  assert.equal(chat.threadName, "work");
+  assert.equal((await readThread(other)).session, null);
+  await assert.rejects(readFile(sessionBackupPath(other)), { code: "ENOENT" });
+});
+
 test("/new creates a selectable empty thread before the first message and never overwrites another thread", async t => {
   const cwd = await mkdtemp(path.join(tmpdir(), "ask-new-thread-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
@@ -212,6 +432,63 @@ test("/new creates a selectable empty thread before the first message and never 
   await reopened.switchThread("work");
   assert.deepEqual(reopened.attachmentPaths, ["keep.ts"], "existing thread kept its context");
   assert.equal(calls, 0);
+});
+
+test("/compact appends a visible boundary without replacing earlier messages, including after reopening", async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "ask-compact-ui-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  let started!: () => void;
+  let finish!: () => void;
+  const requestStarted = new Promise<void>(resolve => { started = resolve; });
+  const releaseRequest = new Promise<void>(resolve => { finish = resolve; });
+  let calls = 0;
+  const client: ChatClient = { chat: { completions: { async create() {
+    if (++calls === 2) { started(); await releaseRequest; }
+    return { id: "mock", created: 0, model: "stub", object: "chat.completion", choices: [{
+      index: 0, finish_reason: "stop", logprobs: null, message: { role: "assistant", refusal: null,
+        content: calls === 1 ? "original answer" : "compacted notes" },
+    }] };
+  } } } };
+  const chat = new TuiChat(client, { cwd, env: { ASK_STATE_DIR: path.join(cwd, "state") } });
+  const setup = await createTestRenderer({ width: 110, height: 38, kittyKeyboard: true });
+  t.after(() => setup.dispose());
+  const ui = mountChatUI(setup.renderer, chat, "stub");
+  const command = async (text: string) => {
+    ui.input.setText(text); ui.input.gotoBufferEnd(); setup.mockInput.pressEnter();
+    await waitUntilIdle(ui); await setup.flush();
+  };
+  await command("/new work");
+  await command("original question");
+  const earlier = [...ui.transcript.getChildren()];
+  ui.input.setText("/compact"); ui.input.gotoBufferEnd(); setup.mockInput.pressEnter();
+  try {
+    await requestStarted;
+    await setup.flush();
+    const status = setup.renderer.root.findDescendantById("chat-status");
+    assert.ok(status instanceof TextRenderable);
+    assert.equal(status.plainText, "Compacting thread…");
+    assert.ok(status.chunks[0]?.fg?.equals(parseColor(ASK_PALETTE.accent)));
+    assert.ok((status.chunks[0]?.attributes ?? 0) & TextAttributes.BOLD);
+  } finally { finish(); }
+  await waitUntilIdle(ui); await setup.flush();
+  assert.ok(earlier.every((node, i) => ui.transcript.getChildren()[i] === node && !node.isDestroyed));
+  function checkBoundary() {
+    const marker = ui.transcript.getChildren().find(node => node.id.startsWith("compaction-"));
+    assert.ok(marker instanceof BoxRenderable);
+    const [heading, summary] = marker.getChildren();
+    assert.ok(heading instanceof BoxRenderable);
+    const [title] = heading.getChildren();
+    assert.ok(title instanceof TextRenderable && summary instanceof TextRenderable);
+    assert.ok(heading.borderColor.equals(parseColor(ASK_PALETTE.accent)));
+    assert.ok(title.fg.equals(parseColor(ASK_PALETTE.accent)));
+    assert.ok(!title.fg.equals(summary.fg));
+    assert.match(setup.captureCharFrame(), /original question[\s\S]*original answer[\s\S]*History compacted[^\n]*\n[^\n]*━{50,}[\s\S]*compacted notes/);
+  }
+  checkBoundary();
+  await command("/new other");
+  await command("/switch work");
+  checkBoundary();
+  assert.equal(calls, 2);
 });
 
 test("/new → /rename → /switch lists the same empty thread under its new name only", async t => {

@@ -57,7 +57,8 @@ for (const layout of ["src", "dist/src"]) {
     assert.equal(request.messages[0]?.content, "project-system");
     assert.match(stderr, /ignored endpoint .*ask \/trust/);
     assert.doesNotMatch(`${stdout}${stderr}`, /private-|repository-/);
-    assert.equal((await runCli(entry, ["--quiet", "--dry-run", "hello"], cwd, env)).stderr, "");
+    assert.equal((await runCli(entry, ["--quiet", "--dry-run", "hello"], cwd, env)).stderr,
+      "-- destination: https://api.openai.com/v1 (provider: legacy endpoint)\n");
 
     await writeFile(path.join(cwd, "sample.ts"), "const safe = true;");
     await symlink("ask.json", path.join(cwd, "config-alias.txt"));
@@ -81,7 +82,7 @@ for (const layout of ["src", "dist/src"]) {
     const shown = (await runCli(entry, ["--show-config"], cwd, env)).stdout;
     assert.match(shown, /model = "config-model"  \(global ask\.json\)/);
     assert.match(shown, /system = "project-system"  \(project ask\.json\)/);
-    assert.match(shown, /project ask\.json \(untrusted: endpoint and \{env:\} ignored\)/);
+    assert.match(shown, /project ask\.json \(untrusted: endpoint, providers and \{env:\} ignored\)/);
 
     // No key anywhere: the error explains what is no longer read and where to look.
     await assert.rejects(runCli(entry, ["hello"], cwd, env), (error: unknown) => {

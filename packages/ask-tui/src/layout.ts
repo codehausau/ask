@@ -27,16 +27,17 @@ export function createChatLayout(renderer: CliRenderer, model: string, cwd: stri
   root.add(body);
   const main = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, gap: 1 });
   body.add(main);
-  main.add(new TextRenderable(renderer, {
+  const heading = new TextRenderable(renderer, {
     content: `ask  /  ${terminalField(model)}  ·  chat, not an agent`, fg: "#82cfff", flexShrink: 0,
-  }));
+  });
+  main.add(heading);
   const transcript = new ScrollBoxRenderable(renderer, {
     flexGrow: 1, minHeight: 1, scrollY: true, scrollX: false,
     stickyScroll: true, stickyStart: "bottom", contentOptions: { flexDirection: "column", gap: 1 },
     verticalScrollbarOptions: { paddingLeft: 2 }, // Reserve the gap only while the scrollbar is visible.
   });
   main.add(transcript);
-  const status = new TextRenderable(renderer, { content: "Ready · /help for commands", fg: "#9baac1", height: 1, flexShrink: 0, wrapMode: "none" });
+  const status = new TextRenderable(renderer, { id: "chat-status", content: "Ready · /help for commands", fg: "#9baac1", height: 1, flexShrink: 0, wrapMode: "none" });
   main.add(status);
   const composer = new BoxRenderable(renderer, { height: COMPOSER_ROWS, flexDirection: "column", flexShrink: 0, overflow: "visible" });
   const composerFooter = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0, gap: 0, overflow: "visible" });
@@ -197,6 +198,10 @@ export function createChatLayout(renderer: CliRenderer, model: string, cwd: stri
   return {
     root, transcript, status, composer, input, picker, pickerMetadata, pickerRows, pickerHint,
     sidebar, sidebarDivider, footerLeft, footerRight, refreshSummary,
+    setModel(label: string) {
+      model = label;
+      heading.content = `ask  /  ${terminalField(model)}  ·  chat, not an agent`;
+    },
     resize() {
       sidebarDrag = null; dividerHovered = false; updateDividerAppearance();
       topCap.content = "▄".repeat(renderer.width); bottomCap.content = "▀".repeat(renderer.width);
