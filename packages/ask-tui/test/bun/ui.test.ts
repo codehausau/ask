@@ -97,9 +97,20 @@ test("401s leave prompts recallable without creating turns, leaking the key, or 
   assert.match(setup.captureCharFrame(), /401:/);
   assert.doesNotMatch(setup.captureCharFrame(), /PRIVATE-MARKER/);
   draft("testing again"); setup.mockInput.pressEnter(); await secondStarted;
+  const spinner = /([\u2801-\u28ff]) Waiting for stub… \d+\.\ds · no automatic follow-up/;
+  const firstFrame = await setup.waitForFrame((frame) => spinner.test(frame));
+  const firstGlyph = spinner.exec(firstFrame)?.[1];
+  let nextGlyph = firstGlyph;
+  for (let attempt = 0; attempt < 30 && nextGlyph === firstGlyph; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await setup.flush();
+    nextGlyph = spinner.exec(setup.captureCharFrame())?.[1];
+  }
+  assert.ok(nextGlyph && nextGlyph !== firstGlyph, "spinner advances while the request is pending");
   draft("unfinished"); finish(); await waitUntilIdle(ui); await setup.flush();
   assert.equal(ui.input.plainText, "unfinished");
   assert.match(setup.captureCharFrame(), /kept your current draft/);
+  assert.doesNotMatch(setup.captureCharFrame(), /Waiting for stub/);
   assert.equal(await arrow("up"), "testing again"); assert.equal(await arrow("up"), "testing");
   assert.equal(await arrow("down"), "testing again"); assert.equal(await arrow("down"), "unfinished");
   assert.equal(chat.sessionStats.turns, 0); assert.equal(chat.savedTurns.length, 0);
@@ -375,12 +386,16 @@ test("ordinary clicks focus the prompt while mouse controls retain their actions
     ui.transcript.focus();
     const bar = ui.transcript.verticalScrollBar;
     assert.equal(bar.visible, true);
-    const scrollTop = ui.transcript.scrollTop;
-    const barX = bar.x + bar.width - 1; // The left columns are padding, not the scrollbar track.
-    await setup.mockMouse.pressDown(barX, bar.y + 1); await setup.flush();
-    assert.equal(ui.input.focused, false, "scrollbar interaction must retain control");
-    await setup.mockMouse.release(barX, bar.y + 1); await setup.flush();
-    assert.ok(ui.transcript.scrollTop < scrollTop, "clicking the scrollbar track must scroll the transcript upward");
+    for (const column of [bar.x + 1, bar.x + 2, bar.x + 3]) {
+      ui.transcript.scrollTo(ui.transcript.scrollHeight); await setup.flush();
+      const bottom = ui.transcript.scrollTop;
+      await setup.mockMouse.click(column, bar.y + 1); await setup.flush();
+      assert.equal(ui.input.focused, false, "scrollbar interaction must retain control");
+      const afterClick = ui.transcript.scrollTop;
+      assert.ok(afterClick < bottom, `clicking scrollbar column ${column} scrolls upward`);
+      await setup.mockMouse.drag(column, bar.y + 1, column, bar.y + bar.height - 2); await setup.flush();
+      assert.ok(ui.transcript.scrollTop > afterClick, `dragging scrollbar column ${column} scrolls downward`);
+    }
     ui.transcript.focus();
     await setup.mockMouse.pressDown(ui.sidebarDivider.x, ui.sidebarDivider.y + 2);
     assert.equal(ui.input.focused, false, "divider interaction must not be overridden");
@@ -399,8 +414,8 @@ test("composer has horizontal padding and half-block caps that track pane and te
     const client: ChatClient = { chat: { completions: { async create() { throw new Error("layout must not ask the model"); } } } };
     const ui = mountChatUI(setup.renderer, new TuiChat(client, { cwd }), "test");
     ui.input.setText("Hello"); ui.input.gotoBufferEnd(); await setup.flush();
-    assert.equal(ui.composer.height, 6);
-    assert.equal(ui.input.height, 4);
+    assert.equal(ui.composer.height, 3);
+    assert.equal(ui.input.height, 1);
     assert.equal(ui.input.x, ui.composer.x + 3);
     assert.equal(ui.input.y, ui.composer.y + 1);
     assert.equal(ui.input.width, ui.composer.width - 5);
@@ -419,6 +434,7 @@ test("composer has horizontal padding and half-block caps that track pane and te
     assertCaps();
     assert.match(setup.captureCharFrame().split("\n")[ui.input.y]!.slice(ui.composer.x), /^│  Hello/);
     ui.input.setText("x".repeat(ui.input.width + 1)); ui.input.gotoBufferEnd(); await setup.flush();
+    assert.equal(ui.input.height, 2);
     const wrapped = setup.captureCharFrame().split("\n");
     assert.equal(wrapped[ui.input.y]!.slice(ui.composer.x, ui.input.x), "│  ");
     assert.equal(wrapped[ui.input.y]!.slice(ui.input.x + ui.input.width, ui.composer.x + ui.composer.width), "  ");
@@ -446,6 +462,45 @@ test("composer has horizontal padding and half-block caps that track pane and te
     await setup.dispose();
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("composer follows the draft's wrapped height up to both viewport limits", async (t) => {
+  const setup = await createTestRenderer({ width: 100, height: 40, kittyKeyboard: true });
+  t.after(() => setup.dispose());
+  const client: ChatClient = { chat: { completions: { async create() { throw new Error("must not submit"); } } } };
+  const ui = mountChatUI(setup.renderer, new TuiChat(client, { cwd: process.cwd() }), "test");
+  await setup.flush();
+  assert.equal(ui.input.height, 1);
+
+  ui.input.setText("word ".repeat(16).trimEnd()); await setup.flush();
+  assert.equal(ui.input.height, 1);
+  setup.resize(55, 40); await setup.flush();
+  assert.equal(ui.input.height, 2, "narrower editor rewraps the draft");
+  setup.resize(100, 40); await setup.flush();
+  assert.equal(ui.input.height, 1);
+
+  const draft = Array.from({ length: 28 }, (_, i) => `Line ${i + 1}`).join("\n") + " @a";
+  ui.setCandidates(["a.ts"]);
+  ui.input.setText(draft); ui.input.gotoBufferEnd(); await setup.flush();
+  assert.equal(ui.input.height, 20);
+  assert.equal(ui.picker.visible, true);
+  assert.equal(ui.picker.y + ui.picker.height, ui.composer.y);
+  assert.ok(ui.input.scrollY > 0);
+  assert.match(setup.captureCharFrame(), /Line 28 @a/);
+  setup.resize(100, 25); await setup.flush();
+  assert.equal(ui.input.height, 16, "two thirds is rounded down to a whole row");
+  assert.equal(ui.picker.y + ui.picker.height, ui.composer.y);
+  assert.ok(ui.picker.y >= 0);
+  assert.ok(ui.footerRight.y < setup.renderer.height);
+  assert.equal(ui.input.plainText, draft);
+  assert.match(setup.captureCharFrame(), /Line 28 @a/);
+
+  ui.input.setText("one\ntwo\n"); await setup.flush();
+  assert.equal(ui.input.height, 3, "trailing blank lines are editable rows");
+  ui.input.clear(); await setup.flush();
+  assert.equal(ui.input.height, 1);
+  assert.equal(ui.input.scrollY, 0);
+  assert.equal(ui.picker.visible, false);
 });
 
 test("sidebar divider drags across pane boundaries, clamps safely and remembers session width", async () => {
@@ -1704,19 +1759,118 @@ test("transcript scrollbar spacing is reserved only while content overflows", as
     });
     ui.transcript.add(text); await setup.flush();
     assert.equal(ui.transcript.verticalScrollBar.visible, true);
-    assert.equal(ui.transcript.verticalScrollBar.width, 3, "one scrollbar column plus two gap columns");
-    assert.equal(text.width, ui.transcript.width - 3);
+    assert.equal(ui.transcript.verticalScrollBar.width, 4, "one track column, two marker gutters, and one gap column");
+    assert.equal(text.width, ui.transcript.width - 4);
+    const bar = ui.transcript.verticalScrollBar;
+    const panel = ui.input.backgroundColor;
+    const thumb = parseColor("#5b687a"); // Midpoint between the default panel and muted colors.
+    const gutter = setup.captureSpans().lines.slice(bar.y, bar.y + bar.height).map(({ spans }) => {
+      const cells = spans.flatMap((span) => Array.from({ length: span.width }, () => span));
+      return cells.slice(bar.x, bar.x + bar.width);
+    });
+    assert.ok(gutter.every(([gap]) => gap && !gap.bg.equals(panel)));
+    const background = parseColor(ASK_PALETTE.background);
+    assert.ok(gutter.every(([, left, , right]) => left?.bg.equals(background) && right?.bg.equals(background)),
+      "both marker gutters use the transcript background, not the track background");
+    assert.ok(markerColors(setup, bar.x + 1, bar.y, bar.height).every((color) => color === undefined),
+      "the prompt gutter has no filler glyphs");
+    assert.ok(gutter.some(([, , track]) => track?.bg.equals(panel)), "track shares the input background");
+    assert.ok(gutter.some(([, , track]) => track?.fg.equals(thumb) || track?.bg.equals(thumb)),
+      "thumb contrasts with the track");
     setup.resize(110, 100); await setup.flush();
     assert.equal(ui.transcript.verticalScrollBar.visible, false);
     assert.equal(text.width, ui.transcript.width);
     setup.resize(110, 35); await setup.flush();
     assert.equal(ui.transcript.verticalScrollBar.visible, true);
-    assert.equal(text.width, ui.transcript.width - 3);
+    assert.equal(text.width, ui.transcript.width - 4);
     ui.input.setText("/clear"); ui.input.gotoBufferEnd(); setup.mockInput.pressEnter();
     await waitUntilIdle(ui); await setup.flush();
     assert.equal(ui.transcript.verticalScrollBar.visible, false);
     assert.equal(ui.transcript.content.width, ui.transcript.width);
   } finally { await setup.dispose(); await rm(cwd, { recursive: true, force: true }); }
+});
+
+const promptMarkerColor = "#5e94b8"; // Default accent softened toward the track background.
+
+function markerColors(setup: Awaited<ReturnType<typeof createTestRenderer>>, x: number, y: number, height: number) {
+  return setup.captureSpans().lines.slice(y, y + height).map(({ spans }) => {
+    let start = 0;
+    const span = spans.find(({ width }) => {
+      const end = start + width;
+      if (x >= start && x < end) return true;
+      start = end;
+      return false;
+    });
+    assert.ok(span);
+    const glyph = span.text[x - start];
+    return glyph && "▐┓┃┛╸┐│┊┘╴".includes(glyph) ? span.fg : undefined;
+  });
+}
+
+test("transcript scrollbar scales prompt markers with their rendered height", async (t) => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "ask-tui-scrollbar-markers-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const setup = await createTestRenderer({ width: 110, height: 35, kittyKeyboard: true });
+  t.after(() => setup.dispose());
+  const answer = Array.from({ length: 60 }, (_, index) => `Line ${index}`).join("\n\n");
+  const client: ChatClient = { chat: { completions: { async create() {
+    return { id: "test", object: "chat.completion", created: 0, model: "test", choices: [
+      { index: 0, finish_reason: "stop", logprobs: null, message: { role: "assistant", refusal: null, content: answer } },
+    ] };
+  } } } };
+  const ui = mountChatUI(setup.renderer, new TuiChat(client, { cwd }), "test");
+  for (const prompt of [Array.from({ length: 42 }, (_, i) => `Prompt line ${i}`).join("\n"), "Second prompt"]) {
+    ui.input.setText(prompt); ui.input.gotoBufferEnd(); setup.mockInput.pressEnter();
+    await waitUntilIdle(ui); await setup.flush();
+  }
+  const { transcript } = ui;
+  const bar = transcript.verticalScrollBar;
+  const markerColumn = () => bar.x + 1;
+  const prompt = parseColor(promptMarkerColor);
+  const markerRows = () => markerColors(setup, markerColumn(), bar.y, bar.height)
+    .flatMap((color, row) => color?.equals(prompt) ? [row] : []);
+
+  assert.equal(bar.visible, true);
+  assert.ok(transcript.scrollTop > 0);
+  const atBottom = markerRows();
+  transcript.scrollTo(0); await setup.flush();
+  const prompts = transcript.getChildren().filter((child) => child.id.startsWith("user-"));
+  assert.equal(prompts.length, 2);
+  const expectedRows = (node: Renderable) => {
+    const start = node.screenY - transcript.content.y;
+    const scale = bar.height / transcript.scrollHeight;
+    const first = Math.round(start * scale);
+    return Array.from({ length: Math.max(1, Math.round((start + node.height) * scale) - first) }, (_, i) => first + i);
+  };
+  const expected = () => prompts.flatMap(expectedRows);
+  assert.deepEqual(markerRows(), expected(), "only user prompts have a marker, even when offscreen");
+  const firstMarker = setup.captureSpans().lines[bar.y + markerRows()[0]!]!.spans.find(({ text }) => text.includes("▐"));
+  assert.ok(firstMarker?.bg.equals(parseColor(ASK_PALETTE.background)), "right-aligned prompt marker uses the transcript background");
+  assert.deepEqual(atBottom, markerRows(), "scrolling moves the thumb, not the markers");
+  assert.ok(expectedRows(prompts[0]!).length * 2 > transcript._scrollState().bars[1].thumbSize,
+    "a prompt taller than the viewport has a marker longer than the thumb");
+  setup.resize(110, 50); await setup.flush();
+  assert.deepEqual(markerRows(), expected());
+  assert.notDeepEqual(markerRows(), atBottom, "markers rescale with the scrollbar");
+  setup.resize(110, 300); await setup.flush();
+  assert.equal(bar.visible, false);
+  setup.resize(110, 35); await setup.flush();
+  assert.deepEqual(markerRows(), atBottom);
+
+  ui.input.setText("/"); ui.input.gotoBufferEnd(); await setup.flush();
+  assert.equal(ui.picker.visible, true);
+  const popupRow = ui.picker.y + 1;
+  const rightColumn = bar.x + bar.width - 1;
+  assert.ok(popupRow >= bar.y && popupRow < bar.y + bar.height);
+  assert.equal(rightColumn, ui.picker.x + ui.picker.width - 1);
+  assert.equal(setup.captureCharFrame().split("\n")[popupRow]?.[rightColumn], "│", "popup covers the track");
+
+  ui.input.setText("/clear"); ui.input.gotoBufferEnd(); setup.mockInput.pressEnter();
+  await waitUntilIdle(ui); await setup.flush();
+  transcript.add(new TextRenderable(setup.renderer, { content: answer, width: "100%", flexShrink: 0 }));
+  await setup.flush();
+  assert.equal(bar.visible, true);
+  assert.deepEqual(markerRows(), [], "overflow after clearing must not bring back old markers");
 });
 
 test("/clear clears the transcript and proposals while retaining attachments, skills and theme", async () => {
@@ -1940,6 +2094,7 @@ for (const updateView of ["search-replace", "diff"] as const) {
 }
 
 test("update actions share per-file review, cancel, apply and reject state with commands", async () => {
+  const appliedColor = "#72a591"; // Default green softened toward the transcript background.
   const cwd = await mkdtemp(path.join(tmpdir(), "ask-tui-update-actions-"));
   const setup = await createTestRenderer({ width: 140, height: 100, kittyKeyboard: true });
   try {
@@ -1980,10 +2135,46 @@ test("update actions share per-file review, cancel, apply and reject state with 
       await setup.mockMouse.click(button.x + 2, button.y);
       await waitUntilIdle(ui); await setup.flush();
     }
+    function assertEditMarkers(pending: readonly Renderable[], applied: readonly Renderable[], rejected: readonly Renderable[] = []) {
+      const { transcript } = ui;
+      const bar = transcript.verticalScrollBar;
+      assert.equal(bar.visible, true);
+      const right = bar.x + bar.width - 1;
+      const left = bar.x + 1;
+      const expectedLeft = new Map<number, string>();
+      const expectedRight = new Map<number, string>();
+      function expect(lane: Map<number, string>, nodes: readonly Renderable[], color: string) {
+        const scale = bar.height / transcript.scrollHeight;
+        for (const node of nodes) {
+          const offset = node.screenY - transcript.content.y;
+          const start = Math.min(bar.height - 1, Math.round(offset * scale));
+          const end = Math.max(start + 1, Math.round((offset + node.height) * scale));
+          for (let row = start; row < end; row++) lane.set(row, color);
+        }
+      }
+      const prompts = transcript.getChildren().filter((child) => child.id.startsWith("user-"));
+      expect(expectedLeft, prompts, promptMarkerColor);
+      expect(expectedRight, rejected, "#4f5867"); // Default muted color softened toward the transcript background.
+      expect(expectedRight, applied, appliedColor);
+      expect(expectedRight, pending, ASK_PALETTE.warning);
+      for (const [column, expected] of [[left, expectedLeft], [right, expectedRight]] as const) {
+        markerColors(setup, column, bar.y, bar.height).forEach((actual, row) => {
+          const color = expected.get(row);
+          assert.deepEqual(actual?.toInts(), color ? parseColor(color).toInts() : undefined, `marker column ${column}, row ${row}`);
+        });
+      }
+    }
+    ui.transcript.add(new TextRenderable(setup.renderer, {
+      content: "Earlier history\n".repeat(100), width: "100%", flexShrink: 0,
+    }));
     await send("Fix @a.ts @b.ts");
     const panels = ui.transcript.getChildren().filter((child) => child.id.startsWith("update-"));
     assert.equal(panels.length, 3);
     const [first, second, other] = panels as [Renderable, Renderable, Renderable];
+    assertEditMarkers(panels, []);
+    ui.transcript.scrollTo(0); await setup.flush();
+    assertEditMarkers(panels, []);
+    ui.transcript.scrollTo(ui.transcript.scrollHeight); await setup.flush();
     for (const panel of panels) {
       assert.ok(node(panel, "-actions").visible && node(panel, "-review").visible && node(panel, "-reject").visible);
       assert.ok(!node(panel, "-apply").visible);
@@ -2002,6 +2193,7 @@ test("update actions share per-file review, cancel, apply and reject state with 
     await assert.rejects(chat.apply(["a.ts"]), /Use \/review before \/apply/);
     const reviewPosition = { x: node(first, "-review").x + 2, y: node(first, "-review").y };
     await click(first, "review");
+    assertEditMarkers(panels, []);
     await setup.mockMouse.click(reviewPosition.x, reviewPosition.y); await setup.flush();
     assert.equal(await readFile(path.join(cwd, "a.ts"), "utf8"), original, "a second click at Review must not apply");
     for (const panel of [first, second]) {
@@ -2033,6 +2225,13 @@ test("update actions share per-file review, cancel, apply and reject state with 
     assert.equal(ui.input.plainText, "keep my draft");
     await click(first, "review");
     await click(first, "apply");
+    assertEditMarkers([other], [first, second]);
+    const appliedBar = ui.transcript.verticalScrollBar;
+    const appliedColumn = appliedBar.x + appliedBar.width - 1;
+    const appliedColors = markerColors(setup, appliedColumn, appliedBar.y, appliedBar.height);
+    const appliedFrame = setup.captureCharFrame().split("\n").slice(appliedBar.y, appliedBar.y + appliedBar.height)
+      .map((row, i) => appliedColors[i]?.equals(parseColor(appliedColor)) ? row[appliedColumn] : "").join("");
+    assert.match(appliedFrame, /^┐│+┘/);
     assert.equal(await readFile(path.join(cwd, "a.ts"), "utf8"), "context line\nnew one\nnew two\n");
     for (const panel of [first, second]) {
       assert.ok(node(panel, "-actions").visible && node(panel, "-applied").visible);
@@ -2041,6 +2240,7 @@ test("update actions share per-file review, cancel, apply and reject state with 
     }
     assert.equal(chat.pendingCount, 1);
     await click(other, "reject");
+    assertEditMarkers([], [first, second], [other]);
     assert.equal(await readFile(path.join(cwd, "b.ts"), "utf8"), "old\n");
     assert.equal(chat.pendingCount, 0);
     assert.ok(node(other, "-actions").visible && node(other, "-rejected").visible);
@@ -2051,6 +2251,7 @@ test("update actions share per-file review, cancel, apply and reject state with 
     response = block("a.ts", "new one", "final one");
     await send("Improve it again");
     const latest = ui.transcript.getChildren().filter((child) => child.id.startsWith("update-")).at(-1)!;
+    assertEditMarkers([latest], [first, second], [other]);
     const latestPreview = content(latest);
     await send("/review a.ts");
     assert.equal(content(latest), latestPreview, "/review uses the same preview diff");
@@ -2069,6 +2270,29 @@ test("update actions share per-file review, cancel, apply and reject state with 
     assert.ok(node(last, "-actions").visible && node(last, "-rejected").visible);
     assert.ok(!node(last, "-buttons").visible && !node(last, "-guidance").visible);
     assert.equal(await readFile(path.join(cwd, "b.ts"), "utf8"), "old\n");
+    assertEditMarkers([], [first, second, latest], [other, last]);
+    response = block("b.ts", "old", Array.from({ length: 130 }, (_, i) => `new line ${i}`).join("\n"));
+    await send("Try a larger change to b.ts");
+    const tall = ui.transcript.getChildren().filter((child) => child.id.startsWith("update-")).at(-1)!;
+    assertEditMarkers([tall], [first, second, latest], [other, last]);
+    const bar = ui.transcript.verticalScrollBar;
+    const yellow = parseColor(ASK_PALETTE.warning);
+    const editColumn = bar.x + bar.width - 1;
+    const markerColorsByRow = markerColors(setup, editColumn, bar.y, bar.height);
+    const markerHeight = markerColorsByRow.filter((color) => color?.equals(yellow)).length;
+    const tallFrame = setup.captureCharFrame().split("\n").slice(bar.y, bar.y + bar.height)
+      .map((row, i) => markerColorsByRow[i]?.equals(yellow) ? row[editColumn] : "").join("");
+    assert.match(tallFrame, /^┓┃+┛$/);
+    assert.ok(markerHeight * 2 > ui.transcript._scrollState().bars[1].thumbSize,
+      "an edit taller than the viewport has a marker longer than the thumb");
+    await send("/reject b.ts");
+    assertEditMarkers([], [first, second, latest], [other, last, tall]);
+    const rightColumn = bar.x + bar.width - 1;
+    const rejectedFrame = setup.captureCharFrame().split("\n")
+      .slice(bar.y, bar.y + bar.height).map((row) => row[rightColumn]).join("");
+    assert.match(rejectedFrame, /┐┊+┘/);
+    await send("/clear");
+    assert.equal(ui.transcript.verticalScrollBar.visible, false);
   } finally { await setup.dispose(); await rm(cwd, { recursive: true, force: true }); }
 });
 

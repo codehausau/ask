@@ -102,6 +102,11 @@ component with `.` to reveal matching hidden entries, for example `@.` or
 `@src/.config` (or `/attach src/.`). A period in a normal filename extension
 does not reveal hidden paths. Secret/build-directory skip rules still apply.
 
+The composer starts at one line and grows with newlines and wrapped text, up to
+20 lines or two-thirds of the terminal height, whichever is smaller. On very
+short terminals it leaves room for the rest of the layout. Longer drafts scroll
+inside the composer.
+
 The composer has a blue left border matching user messages, two columns of
 inner padding on each side, and half-block
 top/bottom caps (`▄` / `▀`) for visual spacing. Terminal rows remain whole cells;
@@ -115,7 +120,12 @@ sidebar divider retain their own mouse behavior; clicks inside the editor
 still position its cursor normally.
 
 User messages have a contrasting background and left border; replies appear
-without separate `You`/`Assistant` label lines.
+without separate `You`/`Assistant` label lines. The transcript scrollbar has thin
+markers along both edges, on the transcript background. Prompt markers meet the
+left edge of the track. Pending edits use a heavy yellow frame, applied edits
+use a thin solid green frame, and rejected edits use a thin dashed grey frame.
+Markers are proportional to each block's rendered height,
+including offscreen blocks. You can click or drag the track or either marker gutter.
 
 ### Command and context popups
 
