@@ -17,6 +17,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promise
 import { homedir } from "node:os";
 import path from "node:path";
 
+import { buildRequest, type BuildRequestOptions } from "./chat.ts";
 import { gitRoot } from "./git.ts";
 
 export const SESSION_VERSION = 2;
@@ -70,6 +71,8 @@ export interface Session {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly turns: readonly SessionTurn[];
+  /** Older turns kept for display, never sent back to the model. */
+  readonly transcriptPrefix?: readonly SessionTurn[];
   /** Composer recall only. A failed submission has no answer and is never a model turn. */
   readonly failedPrompts?: readonly { readonly afterTurns: number; readonly text: string }[];
   /** Context retained independently of conversation turns by /clear. */
@@ -104,13 +107,13 @@ export function stateDir(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(homedir(), ".local", "state", "ask");
 }
 
-export function sessionPath({ scope, name, env }: SessionKey): string {
+export function sessionPath({ scope, name, env }: SessionKey, version = SESSION_VERSION): string {
   const digest = createHash("sha256").update(`${scope}\0${name}`).digest("hex").slice(0, 16);
-  return path.join(stateDir(env), "sessions-v2", `${digest}.json`);
+  return path.join(stateDir(env), version === 1 ? "sessions" : "sessions-v2", `${digest}.json`);
 }
 
 function legacyPath(key: SessionKey): string {
-  return path.join(stateDir(key.env), "sessions", path.basename(sessionPath(key)));
+  return sessionPath(key, 1);
 }
 
 export function emptySession(scope: string, name: string): Session {
@@ -152,6 +155,7 @@ function isSession(value: unknown): value is Session {
     typeof candidate.scope === "string" &&
     typeof candidate.createdAt === "string" && typeof candidate.updatedAt === "string" && Number.isFinite(Date.parse(candidate.updatedAt)) &&
     Array.isArray(candidate.turns) && candidate.turns.every(isTurn) &&
+    (candidate.transcriptPrefix === undefined || (Array.isArray(candidate.transcriptPrefix) && candidate.transcriptPrefix.every(isTurn))) &&
     (candidate.failedPrompts === undefined || (Array.isArray(candidate.failedPrompts) &&
       candidate.failedPrompts.every((p, i, all) => p && typeof p.text === "string" && count(p.afterTurns) &&
         p.afterTurns <= candidate.turns!.length && (i === 0 || all[i - 1]!.afterTurns <= p.afterTurns)))) &&
@@ -249,13 +253,16 @@ function locked<T>(key: SessionKey, action: () => Promise<T>): Promise<T> {
   return lockFile(sessionPath(key), `Thread ${JSON.stringify(key.name)}`, action);
 }
 
-function checkRevision(current: ThreadRecord, expected: string | null): void {
-  if (current.revision !== expected) throw new Error("Thread changed in another process; reopen it before saving.");
+function checkRevision(current: ThreadRecord, expected: string | null, message = "Thread changed in another process; reopen it before saving."): void {
+  if (current.revision !== expected) throw new Error(message);
 }
+
+/** Select unconditionally, or only if the shared pointer still selects the replaced thread. */
+export type PointerUpdate = "select" | { readonly ifSelected: string };
 
 /** Compare under the lock, never across a model request. */
 export async function commitThread(key: SessionKey, session: Session, expected: string | null,
-  operation?: "compact" | "clear" | "select"): Promise<string> {
+  operation?: "compact" | "clear" | PointerUpdate): Promise<string> {
   return locked(key, async () => {
     const current = await readThread(key);
     checkRevision(current, expected);
@@ -268,10 +275,10 @@ export async function commitThread(key: SessionKey, session: Session, expected: 
       await rm(legacyPath(key), { force: true });
       await removeBackups(key);
     }
-    if (operation === "select") {
+    if (operation === "select" || typeof operation === "object") {
       // Keep the thread lock through selection: a concurrent rename must not
       // retire this name between the record write and the pointer write.
-      try { await writeCurrentSession(key.scope, key.name, key.env); }
+      try { await writeCurrentSession(key.scope, key.name, key.env, operation === "select" ? undefined : operation.ifSelected); }
       catch (error) { throw new Error(`Thread ${key.name} was saved, but could not be selected: ${String(error)}`); }
     }
     return digest(raw);
@@ -332,7 +339,8 @@ export async function renameThread(key: SessionKey, name: string, expected: stri
       const raw = JSON.stringify(session, null, 2) + "\n";
       const pointer = currentPointerPath(key.scope, key.env);
       return lockFile(pointer, "Current-thread pointer", async () => {
-        const selected = (await optionalText(pointer))?.trim() === key.name;
+        const previousPointer = await optionalText(pointer);
+        const selected = (parseCurrentPointer(previousPointer) ?? DEFAULT_SESSION_NAME) === key.name;
         let copiedBackup = false, movedPointer = false, retiring = false;
         // Publish the complete destination before touching the source. Even a
         // process kill leaves at least one complete copy and a usable pointer.
@@ -350,7 +358,10 @@ export async function renameThread(key: SessionKey, name: string, expected: stri
           // pointer before relinquishing the recovery copy at the destination.
           try {
             if (retiring && backup) await atomicWrite(backup.file, backup.raw);
-            if (movedPointer) await atomicWrite(pointer, `${key.name}\n`);
+            if (movedPointer) {
+              if (previousPointer === null) await rm(pointer, { force: true });
+              else await atomicWrite(pointer, previousPointer);
+            }
             if (copiedBackup) await rm(sessionBackupPath(target));
             await rm(sessionPath(target));
           } catch (rollback) {
@@ -364,12 +375,32 @@ export async function renameThread(key: SessionKey, name: string, expected: stri
   });
 }
 
-export async function resetSession(key: SessionKey, expected?: string | null): Promise<boolean> {
+async function resetUnderLock(key: SessionKey, expected?: string | null): Promise<boolean> {
+  const current = await readThread(key);
+  if (expected !== undefined) checkRevision(current, expected, "Thread changed in another process; refresh the thread list or reopen the thread before deleting.");
+  await removeThreadFiles(key);
+  return current.session !== null;
+}
+
+export function resetSession(key: SessionKey, expected?: string | null): Promise<boolean> {
+  return locked(key, () => resetUnderLock(key, expected));
+}
+
+export function resetAndReplaceThread(key: SessionKey, expected: string, name: string):
+  Promise<{ session: Session; revision: string } | { startError: string }> {
+  if (!isValidSessionName(name) || name === key.name) throw new Error("A replacement thread requires a new name.");
+  // Keep the source locked through the pointer update. Otherwise a /switch
+  // could recreate and select a different thread under the just-deleted name.
   return locked(key, async () => {
-    const current = await readThread(key);
-    if (expected !== undefined) checkRevision(current, expected);
-    await removeThreadFiles(key);
-    return current.session !== null;
+    await resetUnderLock(key, expected);
+    const session = emptySession(key.scope, name);
+    try {
+      const revision = await commitThread({ ...key, name }, session, null, { ifSelected: key.name });
+      return { session, revision };
+    } catch (error) {
+      // Deletion succeeded; the TUI can continue with an empty temporary chat.
+      return { startError: error instanceof Error ? error.message : String(error) };
+    }
   });
 }
 
@@ -378,8 +409,9 @@ export async function clearSession(key: SessionKey, now: Date = new Date()): Pro
   const { session: current, revision } = await readThread(key);
   if (!current) return null;
   const timestamp = now.toISOString();
+  const { transcriptPrefix: _prefix, ...retained } = current;
   const cleared: Session = {
-    ...current, version: SESSION_VERSION, createdAt: timestamp, updatedAt: timestamp, turns: [], failedPrompts: [],
+    ...retained, version: SESSION_VERSION, createdAt: timestamp, updatedAt: timestamp, turns: [], failedPrompts: [],
     context: { refs: sessionRefs(current), skills: sessionSkills(current) },
   };
   await commitThread(key, cleared, revision, "clear");
@@ -457,12 +489,15 @@ export function rememberFailedPrompt(session: Session, text: string): Session {
 }
 
 /** Keep recall positions aligned when either interface trims the oldest turns. */
-export function dropOldestTurns(session: Session, dropped: number): Session {
+export function dropOldestTurns(session: Session, dropped: number, keepTranscript = session.transcriptPrefix !== undefined): Session {
   if (!dropped) return session;
-  return { ...session, turns: session.turns.slice(dropped), ...(session.failedPrompts && {
-    failedPrompts: session.failedPrompts.filter(p => p.afterTurns >= dropped)
-      .map(p => ({ ...p, afterTurns: p.afterTurns - dropped })),
-  }) };
+  return { ...session, turns: session.turns.slice(dropped),
+    ...(keepTranscript && { transcriptPrefix: [...(session.transcriptPrefix ?? []), ...session.turns.slice(0, dropped)] }),
+    ...(session.failedPrompts && {
+      failedPrompts: session.failedPrompts.filter(p => p.afterTurns >= dropped)
+        .map(p => ({ ...p, afterTurns: p.afterTurns - dropped })),
+    }),
+  };
 }
 
 /** System prompt for `/compact`. Terse, factual, no invention. */
@@ -489,20 +524,27 @@ export function buildCompactionPrompt(session: Session): string {
   return `${parts.join("\n\n")}\n\nCompact the thread above into continuation notes.`;
 }
 
+export function buildCompactionRequest(session: Session, options: Omit<BuildRequestOptions, "prompt" | "system" | "history">) {
+  return buildRequest({ ...options, prompt: buildCompactionPrompt(session), system: COMPACT_SYSTEM,
+    maxTokens: options.maxTokens ?? 800 });
+}
+
 /**
- * Replace the thread with a single summary turn, keeping every attached ref so
- * files stay in context. Lossy by design, hence the explicit verb.
+ * Replace active model history with a summary while keeping the original turns
+ * for transcript display and attached refs for future requests.
  */
 export function applyCompaction(
   session: Session,
   summary: string,
   now: Date = new Date(),
+  usage?: SessionTurn["usage"],
 ): Session {
   const timestamp = now.toISOString();
   return {
     ...session,
     updatedAt: timestamp,
     failedPrompts: [],
+    transcriptPrefix: [...(session.transcriptPrefix ?? []), ...session.turns],
     turns: [
       {
         at: timestamp,
@@ -512,6 +554,7 @@ export function applyCompaction(
         answer: summary,
         summary: true,
         covers: session.turns.reduce((total, turn) => total + (turn.covers ?? 1), 0),
+        ...(usage && { usage }),
       },
     ],
   };
@@ -589,6 +632,7 @@ export function appendTurn(session: Session | null, options: AppendOptions): Ses
     ...(session?.context ? { context: session.context } : {}),
     ...(session?.selection ? { selection: session.selection } : {}),
     ...(session?.failedPrompts ? { failedPrompts: session.failedPrompts } : {}),
+    ...(session?.transcriptPrefix ? { transcriptPrefix: session.transcriptPrefix } : {}),
     turns: [...(session?.turns ?? []), turn],
   };
 }
@@ -630,14 +674,18 @@ export function currentPointerPath(scope: string, env: NodeJS.ProcessEnv = proce
   return path.join(stateDir(env), "current", `${digest}.txt`);
 }
 
-/** The thread this scope was switched to, or null if never switched. */
+function parseCurrentPointer(raw: string | null): string | null {
+  const name = raw?.trim();
+  return name && isValidSessionName(name) ? name : null;
+}
+
+/** The thread this scope was switched to, or null if there is no valid pointer. */
 export async function readCurrentSession(
   scope: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string | null> {
   try {
-    const name = (await readFile(currentPointerPath(scope, env), "utf8")).trim();
-    return isValidSessionName(name) ? name : null;
+    return parseCurrentPointer(await readFile(currentPointerPath(scope, env), "utf8"));
   } catch {
     return null;
   }
@@ -647,12 +695,16 @@ export async function writeCurrentSession(
   scope: string,
   name: string,
   env: NodeJS.ProcessEnv = process.env,
+  ifSelected?: string,
 ): Promise<void> {
   if (!isValidSessionName(name)) {
     throw new Error(`invalid thread name "${name}": use letters, digits, dot, dash, underscore`);
   }
   const file = currentPointerPath(scope, env);
-  await lockFile(file, "Current-thread pointer", () => atomicWrite(file, `${name}\n`));
+  await lockFile(file, "Current-thread pointer", async () => {
+    if (ifSelected !== undefined && (parseCurrentPointer(await optionalText(file)) ?? DEFAULT_SESSION_NAME) !== ifSelected) return;
+    await atomicWrite(file, `${name}\n`);
+  });
 }
 
 export async function clearCurrentSession(
@@ -683,6 +735,8 @@ export async function resolveSessionName(
 
 export interface SessionSummary {
   readonly name: string;
+  /** Revision of the same file contents used to build this summary. */
+  readonly revision: string;
   /** Set when this is an archived thread rather than a live one. */
   readonly archivedFrom?: string;
   readonly turns: number;
@@ -711,11 +765,13 @@ export async function listSessions(
       seen.add(entry);
       const file = path.join(dir, entry);
       try {
-        const parsed: unknown = JSON.parse(await readFile(file, "utf8"));
+        const raw = await readFile(file, "utf8");
+        const parsed: unknown = JSON.parse(raw);
         if (!isSession(parsed) || parsed.scope !== scope || parsed.version !== (directory === "sessions" ? 1 : 2)) continue;
         if (entry !== path.basename(sessionPath({ scope, name: parsed.name, env }))) continue;
         summaries.push({
           name: parsed.name,
+          revision: digest(raw),
           ...(parsed.archivedFrom !== undefined ? { archivedFrom: parsed.archivedFrom } : {}),
           turns: parsed.turns.length,
           updatedAt: parsed.updatedAt,
