@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.1](https://github.com/codehausau/ask/compare/v0.4.0...v0.4.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **session:** preserve implicit default selection on rename ([95ecb7d](https://github.com/codehausau/ask/commit/95ecb7d70dcc92750fe3afd8b17985f05ee24149))
+* **tui:** check listed thread revision before reset ([856c9db](https://github.com/codehausau/ask/commit/856c9db9b53cffd6db0d5d931ea6d96ba1090e89))
+* **tui:** guard reset confirmations and preserve thread selection ([081d8ca](https://github.com/codehausau/ask/commit/081d8ca34939e3e668eb926243d4d0eb2541ae0b))
+* **tui:** preserve reset checks and concurrent thread selection ([7bc1350](https://github.com/codehausau/ask/commit/7bc1350149f40a3c3f68cc35e00fb60c0f923101))
+
 ## [0.4.0](https://github.com/codehausau/ask/compare/v0.3.0...v0.4.0) (2026-11-30)
 
 
