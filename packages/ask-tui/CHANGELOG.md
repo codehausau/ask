@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.1](https://github.com/codehausau/ask/compare/ask-tui-v0.4.0...ask-tui-v0.4.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **session:** preserve implicit default selection on rename ([95ecb7d](https://github.com/codehausau/ask/commit/95ecb7d70dcc92750fe3afd8b17985f05ee24149))
+* **tui:** check context window before compaction ([7fa8b8c](https://github.com/codehausau/ask/commit/7fa8b8c14f5d25af71e2835a301c750bc0248263))
+* **tui:** check listed thread revision before reset ([856c9db](https://github.com/codehausau/ask/commit/856c9db9b53cffd6db0d5d931ea6d96ba1090e89))
+* **tui:** guard reset confirmations and preserve thread selection ([081d8ca](https://github.com/codehausau/ask/commit/081d8ca34939e3e668eb926243d4d0eb2541ae0b))
+* **tui:** keep ASK_SESSION overrides invocation-local ([2ad0a67](https://github.com/codehausau/ask/commit/2ad0a6773c82faffc9cfc0816a8c5b9a1c2b9f55))
+* **tui:** keep temporary chats unsaved after reset ([8153cce](https://github.com/codehausau/ask/commit/8153ccebdcf621e9498e6703f9265cfb0b9759b7))
+* **tui:** preserve active thread revision on picker reset ([f127213](https://github.com/codehausau/ask/commit/f127213a990aca61a8749a7a2ff2c83c819b24a1))
+* **tui:** preserve reset checks and concurrent thread selection ([7bc1350](https://github.com/codehausau/ask/commit/7bc1350149f40a3c3f68cc35e00fb60c0f923101))
+* **tui:** preserve thread expiry on implicit resume ([20cc371](https://github.com/codehausau/ask/commit/20cc3717f04b6cd10aab969b56fedb4af8ef723b))
+* **tui:** require a reset choice when the active thread is missing ([f34f311](https://github.com/codehausau/ask/commit/f34f3117ae530de41c0333a5a098dab635746ad9))
+* **tui:** show restored attachments on launch ([81364d1](https://github.com/codehausau/ask/commit/81364d179b2b62f24862d6dacaecd3b1298fc238))
+
 ## [0.4.0](https://github.com/codehausau/ask/compare/ask-tui-v0.3.0...ask-tui-v0.4.0) (2026-11-30)
 
 
