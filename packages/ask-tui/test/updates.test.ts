@@ -162,6 +162,13 @@ test("in a mixed-ending file, SEARCH distinguishes otherwise identical passages 
   assert.throws(() => prepareUpdates(parseUpdates(update("a.ts", "two\r\nend", "x")), files), /no exact match/);
 });
 
+test("a bare CR makes SEARCH and REPLACE verbatim even when every LF follows a CR", () => {
+  const files = memoryFile("a\rb\r\nc");
+  assert.throws(() => prepareUpdates(parseUpdates(update("a.ts", "a\rb\nc", "x")), files), /no exact match/);
+  const [proposal] = prepareUpdates(parseUpdates(update("a.ts", "a\rb\r\nc", "A\rB\nC")), files);
+  assert.equal(proposal!.proposed, "A\rB\nC");
+});
+
 test("paths that run code or change automation are flagged for review", () => {
   for (const [file, reason] of [
     [".github/workflows/ci.yml", /CI/], [".gitlab-ci.yml", /CI/], ["package.json", /scripts/],

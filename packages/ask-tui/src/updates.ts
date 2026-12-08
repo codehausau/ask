@@ -139,8 +139,8 @@ export function prepareUpdates(updates: readonly UpdateBlock[], files: ReadonlyM
   return [...grouped].map(([target, indices]) => {
     const file = files.get(target)!;
     const hasCRLF = file.original.includes("\r\n");
-    const mixed = hasCRLF && /(?:^|[^\r])\n/.test(file.original);
-    const endings = (text: string) => mixed ? text : text.replace(/\r?\n/g, hasCRLF ? "\r\n" : "\n");
+    const verbatim = /\r(?!\n)/.test(file.original) || (hasCRLF && /(?:^|[^\r])\n/.test(file.original));
+    const endings = (text: string) => verbatim ? text : text.replace(/\r?\n/g, hasCRLF ? "\r\n" : "\n");
     const spans = indices.map((index) => {
       const edit = updates[index]!;
       const label = `Block ${index + 1} in ${JSON.stringify(target)}`;

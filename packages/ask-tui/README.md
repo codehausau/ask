@@ -430,9 +430,10 @@ Safety rules:
 - SEARCH must match exactly once, byte-for-byte in UTF-8. There is no fuzzy matching.
   Multiple edits match the original file and must not overlap. In a file that
   uses LF or CRLF throughout, the response's line endings are converted to the
-  file's style. For mixed endings, SEARCH and REPLACE preserve the response's
-  line endings exactly.
-  If SEARCH fails, the error names the file and the block number in the reply.
+  file's style. For mixed endings or files containing a bare carriage return,
+  SEARCH and REPLACE preserve the response's line endings exactly. The
+  SEARCH/REPLACE panel shows payload carriage returns as `\r`.
+  If SEARCH has no unique match, the error names the file and the block number in the reply.
   For no exact match, copy the current attachment's text including whitespace.
   For multiple matches, include adjacent unchanged lines in both SEARCH and REPLACE.
 - Malformed blocks, incomplete responses, or any invalid edit invalidate the

@@ -124,7 +124,9 @@ export function createTranscript(renderer: CliRenderer, transcript: ScrollBoxRen
     for (const region of regions) {
       const prose = lines.slice(start, region.startLine).join("\n");
       if (prose.trim()) addMarkdown(prose);
-      const raw = lines.slice(region.startLine, region.endLine).join("\n");
+      // Framing can use either newline style; payload CRs must stay visible in the panel.
+      const raw = [lines[region.startLine], "<<<<<<< SEARCH", region.block.search,
+        "=======", region.block.replacement, ">>>>>>> REPLACE", "</update>"].join("\n");
       const panel = createUpdatePanel(renderer, `update-${serial++}`, region.block, raw, updateView, byPath.get(region.block.path), (name) => action(name, region.block.path));
       const panels = updatePanels.get(region.block.path) ?? [];
       panels.push(panel); updatePanels.set(region.block.path, panels);
