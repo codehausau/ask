@@ -19,6 +19,8 @@ ${">>>>>>> REPLACE"}
 </update>
 The path attribute is a JSON double-quoted string, exactly matching an attached file's path.
 SEARCH must be nonempty and match exactly once in the original attachment. Preserve whitespace.
+Copy SEARCH from the current attachment. If it repeats, include adjacent unchanged lines
+in both SEARCH and REPLACE until SEARCH identifies only the intended occurrence.
 You may emit multiple blocks, including multiple nonoverlapping edits to one file. Each SEARCH
 matches the ORIGINAL file, not the result of another block. Do not use ellipses or placeholders.
 Do not propose updates to truncated files, create files, delete files, or use other block formats.
@@ -39,9 +41,7 @@ export interface UpdateRegion {
   readonly endLine: number;
 }
 
-/** Strict line-based grammar. Examples inside Markdown fences are not proposals.
- * CRLF responses are read as LF; prepareUpdates restores a CRLF file's endings.
- */
+/** Strict line-based grammar. Examples inside Markdown fences are not proposals. */
 export function parseUpdates(text: string): UpdateBlock[] {
   return parseUpdateRegions(text).map((region) => region.block);
 }
@@ -50,7 +50,10 @@ export function parseUpdates(text: string): UpdateBlock[] {
  * Markdown fence is treated as an update, and any malformed block fails closed.
  */
 export function parseUpdateRegions(text: string): UpdateRegion[] {
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const rawLines = text.split(/(?<=\n)/);
+  const lines = rawLines.map((line) => line.replace(/\r?\n$/, ""));
+  // Only the last line break separates the payload from its closing marker.
+  const payload = (from: number, to: number) => rawLines.slice(from, to).join("").replace(/\r?\n$/, "");
   const updates: UpdateRegion[] = [];
   let fence = "";
   for (let i = 0; i < lines.length; i++) {
@@ -70,14 +73,14 @@ export function parseUpdateRegions(text: string): UpdateRegion[] {
       throw new Error("Invalid update path.");
     }
     if (lines[++i] !== "<<<<<<< SEARCH") throw new Error("Update is missing SEARCH.");
-    const search: string[] = [];
-    while (++i < lines.length && lines[i] !== "=======") search.push(lines[i]!);
-    if (i >= lines.length) throw new Error("Update is missing the replacement separator.");
-    const replacement: string[] = [];
-    while (++i < lines.length && lines[i] !== ">>>>>>> REPLACE") replacement.push(lines[i]!);
-    if (i >= lines.length || lines[++i] !== "</update>") throw new Error("Incomplete update block.");
-    const before = search.join("\n");
-    const after = replacement.join("\n");
+    const searchStart = i + 1;
+    const separator = lines.indexOf("=======", searchStart);
+    if (separator < 0) throw new Error("Update is missing the replacement separator.");
+    const endMarker = lines.indexOf(">>>>>>> REPLACE", separator + 1);
+    if (endMarker < 0 || lines[endMarker + 1] !== "</update>") throw new Error("Incomplete update block.");
+    i = endMarker + 1;
+    const before = payload(searchStart, separator);
+    const after = payload(separator + 1, endMarker);
     if (Buffer.from(before, "utf8").toString("utf8") !== before || Buffer.from(after, "utf8").toString("utf8") !== after) {
       throw new Error("Update contains invalid Unicode text.");
     }
@@ -128,28 +131,33 @@ export async function captureEditableFiles(blocks: readonly ContextBlock[], cwd:
 
 /** Every block validates against the original bytes; never fuzzy-match or rebase. */
 export function prepareUpdates(updates: readonly UpdateBlock[], files: ReadonlyMap<string, EditableFile>): ProposedUpdate[] {
-  const grouped = new Map<string, UpdateBlock[]>();
-  for (const update of updates) {
-    if (!files.has(update.path)) throw new Error(`Cannot update ${JSON.stringify(update.path)}: not an editable, complete attachment in this request.`);
-    grouped.set(update.path, [...(grouped.get(update.path) ?? []), update]);
+  const grouped = new Map<string, number[]>();
+  for (const [index, update] of updates.entries()) {
+    if (!files.has(update.path)) throw new Error(`Block ${index + 1} in ${JSON.stringify(update.path)}: not an editable, complete attachment in this request.`);
+    grouped.set(update.path, [...(grouped.get(update.path) ?? []), index]);
   }
-  return [...grouped].map(([target, edits]) => {
+  return [...grouped].map(([target, indices]) => {
     const file = files.get(target)!;
-    // Models write LF. In a file that consistently uses CRLF, match and write CRLF.
-    const crlf = file.original.includes("\r\n") && !/(?:^|[^\r])\n/.test(file.original);
-    const endings = (text: string) => crlf && !text.includes("\r") ? text.replace(/\n/g, "\r\n") : text;
-    const spans = edits.map((edit) => {
+    const hasCRLF = file.original.includes("\r\n");
+    const mixed = hasCRLF && /(?:^|[^\r])\n/.test(file.original);
+    const endings = (text: string) => mixed ? text : text.replace(/\r?\n/g, hasCRLF ? "\r\n" : "\n");
+    const spans = indices.map((index) => {
+      const edit = updates[index]!;
+      const label = `Block ${index + 1} in ${JSON.stringify(target)}`;
       const search = endings(edit.search);
       const start = file.original.indexOf(search);
-      if (start < 0 || file.original.indexOf(search, start + 1) >= 0) {
-        throw new Error(`SEARCH must match exactly once in ${JSON.stringify(target)}.`);
+      if (start < 0) {
+        throw new Error(`${label}: SEARCH has no exact match. Copy from the current attachment, including whitespace and line endings.`);
       }
-      return { start, end: start + search.length, replacement: endings(edit.replacement) };
+      if (file.original.indexOf(search, start + 1) >= 0) {
+        throw new Error(`${label}: SEARCH has multiple matches. Include adjacent unchanged lines to identify the intended occurrence.`);
+      }
+      return { start, end: start + search.length, replacement: endings(edit.replacement), blockNumber: index + 1 };
     }).sort((a, b) => a.start - b.start);
     let end = 0;
     let proposed = "";
-    for (const span of spans) {
-      if (span.start < end) throw new Error(`Overlapping updates in ${JSON.stringify(target)}.`);
+    for (const [i, span] of spans.entries()) {
+      if (span.start < end) throw new Error(`Overlapping updates in ${JSON.stringify(target)}: blocks ${spans[i - 1]!.blockNumber} and ${span.blockNumber} edit the same text.`);
       proposed += file.original.slice(end, span.start) + span.replacement;
       end = span.end;
     }
