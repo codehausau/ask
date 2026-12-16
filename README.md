@@ -118,6 +118,10 @@ needed for publication is `NPM_TOKEN`. Permissions are scoped per job, including
    `.release-please-manifest.json`. The packages are linked (`linked-versions`):
    a change to either releases both at the same version, because `ask-tui`
    depends on the exact matching `ask`.
+   The workflow applies a narrowly scoped compatibility patch to the pinned
+   Release Please action: its linked-versions plugin otherwise skips core
+   because core's legacy tags omit the component name. The patch verifies the
+   bundled plugin before use and fails closed if an action update changes it.
    Review it and let the checks pass. If GitHub holds the bot-created PR's workflows
    for approval, a maintainer with write access must select **Approve workflows
    to run** on the PR.
