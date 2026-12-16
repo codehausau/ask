@@ -64,7 +64,7 @@ test("updates validate all original matches and do not cascade", async () => {
     assert.equal(edits[0]?.proposed, "ONE\ntwo\nTHREE\n");
     // Unchanged lines between edits are context, not removed and re-added.
     assert.match(updateDiff(edits[0]!), /@@ -1,3 \+1,3 @@\n-one\n\+ONE\n two\n-three\n\+THREE$/);
-    assert.throws(() => prepareUpdates(parseUpdates(update("a.ts", "ONE", "next")), files), /exactly once/);
+    assert.throws(() => prepareUpdates(parseUpdates(update("a.ts", "ONE", "next")), files), /Block 1 in "a\.ts": SEARCH has no exact match/);
     assert.throws(() => prepareUpdates(parseUpdates(update("a.ts", "one\ntwo", "x") + "\n" + update("a.ts", "two", "y")), files), /Overlapping/);
     assert.throws(() => prepareUpdates(parseUpdates(update("other.ts", "one", "x")), files), /not an editable/);
     assert.throws(() => prepareUpdates(parseUpdates(update("./a.ts", "one", "x")), files), /not an editable/);
@@ -79,7 +79,7 @@ test("non-unique and overlapping substring occurrences are rejected", async () =
   try {
     await writeFile(path.join(cwd, "a.ts"), "aaa");
     const files = await captureEditableFiles((await collectContext(["a.ts"], { cwd })).blocks, cwd);
-    assert.throws(() => prepareUpdates(parseUpdates(update("a.ts", "aa", "b")), files), /exactly once/);
+    assert.throws(() => prepareUpdates(parseUpdates(update("a.ts", "aa", "b")), files), /Block 1 in "a\.ts": SEARCH has multiple matches/);
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 
@@ -141,13 +141,32 @@ test("a replacement that removes a line break shows the joined line", () => {
   assert.match(updateDiff(proposal!), /@@ -1,3 \+1,2 @@\n-one\n-two\n\+one two\n three$/);
 });
 
-test("CRLF files take LF proposals and keep CRLF; CRLF responses parse", () => {
-  const original = "one\r\ntwo\r\nthree\r\n";
-  const response = update("a.ts", "one\ntwo", "ONE\nTWO").replace(/\n/g, "\r\n");
-  const [proposal] = prepareUpdates(parseUpdates(response), memoryFile(original));
-  assert.equal(proposal!.proposed, "ONE\r\nTWO\r\nthree\r\n");
-  // Mixed line endings are not rewritten: the LF search no longer matches exactly once.
-  assert.throws(() => prepareUpdates(parseUpdates(update("a.ts", "one\ntwo", "x")), memoryFile("one\r\ntwo\nthree\n")), /exactly once/);
+test("LF and CRLF responses both respect a uniform target's line endings", () => {
+  for (const targetEol of ["\n", "\r\n"]) {
+    const original = ["one", "two", "three", ""].join(targetEol);
+    for (const responseEol of ["\n", "\r\n"]) {
+      const response = update("a.ts", "one\ntwo", "ONE\nTWO").replace(/\n/g, responseEol);
+      const [proposal] = prepareUpdates(parseUpdates(response), memoryFile(original));
+      assert.equal(proposal!.proposed, ["ONE", "TWO", "three", ""].join(targetEol));
+    }
+  }
+});
+
+test("in a mixed-ending file, SEARCH distinguishes otherwise identical passages and replacement is verbatim", () => {
+  const files = memoryFile("one\r\ntwo\none\ntwo\nend");
+  const response = update("a.ts", "one\r\ntwo\n", "ONE\nTWO\r\n");
+  const [proposal] = prepareUpdates(parseUpdates(response), files);
+  assert.equal(proposal!.proposed, "ONE\nTWO\r\none\ntwo\nend");
+  const [lf] = prepareUpdates(parseUpdates(update("a.ts", "one\ntwo", "")), files);
+  assert.equal(lf!.proposed, "one\r\ntwo\n\nend");
+  assert.throws(() => prepareUpdates(parseUpdates(update("a.ts", "two\r\nend", "x")), files), /no exact match/);
+});
+
+test("a bare CR makes SEARCH and REPLACE verbatim even when every LF follows a CR", () => {
+  const files = memoryFile("a\rb\r\nc");
+  assert.throws(() => prepareUpdates(parseUpdates(update("a.ts", "a\rb\nc", "x")), files), /no exact match/);
+  const [proposal] = prepareUpdates(parseUpdates(update("a.ts", "a\rb\r\nc", "A\rB\nC")), files);
+  assert.equal(proposal!.proposed, "A\rB\nC");
 });
 
 test("paths that run code or change automation are flagged for review", () => {

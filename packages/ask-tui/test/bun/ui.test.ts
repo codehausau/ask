@@ -2114,8 +2114,8 @@ for (const updateView of ["search-replace", "diff"] as const) {
     const cwd = await mkdtemp(path.join(tmpdir(), "ask-tui-update-view-"));
     const setup = await createTestRenderer({ width: 140, height: 60, kittyKeyboard: true });
     try {
-      const original = "const safe = true;\n";
-      const replacement = 'const safe = false; /*\x1b]0;*/hiddenEffect();/*\x07*/';
+      const original = "const safe = true;\r\n// unchanged\n";
+      const replacement = 'const safe = false; /*\x1b]0;*/hiddenEffect();/*\x07*/\r\n// unchanged';
       await writeFile(path.join(cwd, "example.js"), original);
       const raw = `<update path="example.js">\n<<<<<<< SEARCH\n${original.trimEnd()}\n=======\n${replacement}\n>>>>>>> REPLACE\n</update>`;
       let requests = 0;
@@ -2151,7 +2151,10 @@ for (const updateView of ["search-replace", "diff"] as const) {
           assert.match(text(), /-const safe = true;/);
           assert.match(text(), /\+const safe = false;/);
           assert.doesNotMatch(text(), /<<<<<<< SEARCH/);
-        } else assert.match(text(), /<<<<<<< SEARCH[\s\S]*=======/);
+        } else {
+          assert.match(text(), /<<<<<<< SEARCH\nconst safe = true;\\r\n\/\/ unchanged\n=======/);
+          assert.match(text(), /\\r\n\/\/ unchanged\n>>>>>>> REPLACE/);
+        }
         assert.deepEqual(body.chunks.find((chunk) => chunk.text.includes("const safe = true;"))?.fg?.toInts(), [253, 164, 175, 255]);
         assert.deepEqual(body.chunks.find((chunk) => chunk.text.includes("const safe = false;"))?.fg?.toInts(), [167, 243, 208, 255]);
       };

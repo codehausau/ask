@@ -619,6 +619,35 @@ test("ordinary chat retains attachments and allows unsolicited, user-approved up
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 
+test("failed SEARCH reports the response block and rejects the batch; exact context can be reviewed and applied", async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "ask-tui-search-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const original = "first\r\n  repeat\nsecond\n  repeat\n";
+  await writeFile(path.join(cwd, "a.ts"), original);
+  await writeFile(path.join(cwd, "b.ts"), "before");
+  const prefix = [block("a.ts", "second", "SECOND"), block("b.ts", "before", "after")];
+  const { client } = clientWith([
+    { text: [...prefix, block("a.ts", "  repeat", "  changed")].join("\n") },
+    { text: [...prefix, block("a.ts", "first\r\n repeat", "changed")].join("\n") },
+    { text: [...prefix, block("a.ts", "first\r\n  repeat", "first\r\n  changed")].join("\n") },
+  ]);
+  const chat = new TuiChat(client, { cwd });
+  const ambiguous = await chat.submit("Update @a.ts and @b.ts");
+  assert.match(ambiguous.proposalError!, /Block 3 in "a\.ts": SEARCH has multiple matches/);
+  assert.equal(chat.pendingCount, 0);
+  const missing = await chat.submit("Include context");
+  assert.match(missing.proposalError!, /Block 3 in "a\.ts": SEARCH has no exact match/);
+  assert.equal(chat.pendingCount, 0);
+  const corrected = await chat.submit("Copy the exact indentation");
+  assert.equal(corrected.proposalError, null);
+  assert.equal(chat.pendingCount, 2);
+  assert.equal(await readFile(path.join(cwd, "a.ts"), "utf8"), original);
+  chat.review();
+  await chat.apply();
+  assert.equal(await readFile(path.join(cwd, "a.ts"), "utf8"), "first\r\n  changed\nSECOND\n  repeat\n");
+  assert.equal(await readFile(path.join(cwd, "b.ts"), "utf8"), "after");
+});
+
 test("pending proposals must be resolved; reject and new thread never ask or write source files", async () => {
   const cwd = await mkdtemp(path.join(tmpdir(), "ask-tui-"));
   try {
