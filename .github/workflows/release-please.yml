@@ -40,6 +40,9 @@ jobs:
           persist-credentials: false
       - name: Patch and verify linked-version component matching
         run: node .github/scripts/patch-release-please.cjs .release-please-action/dist/index.js
+      # This is a pinned third-party action checked out and patched above, not
+      # an action in this repository; $/ would bypass the patched checkout.
+      # zizmor: ignore[self-repository]
       - uses: ./.release-please-action
         id: release
         with:
