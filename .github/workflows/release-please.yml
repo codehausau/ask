@@ -29,7 +29,20 @@ jobs:
       core_tag: ${{ steps.release.outputs['packages/ask--tag_name'] }}
       tui_tag: ${{ steps.release.outputs['packages/ask-tui--tag_name'] }}
     steps:
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: googleapis/release-please-action
+          ref: 45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+          path: .release-please-action
+          persist-credentials: false
+      - name: Patch and verify linked-version component matching
+        run: node .github/scripts/patch-release-please.cjs .release-please-action/dist/index.js
+      # This is a pinned third-party action checked out and patched above, not
+      # an action in this repository; $/ would bypass the patched checkout.
+      - uses: ./.release-please-action # zizmor: ignore[self-repository]
         id: release
         with:
           target-branch: main
@@ -55,7 +68,10 @@ jobs:
           TUI_TAG: ${{ needs.release-please.outputs.tui_tag }}
         run: |
           set -euo pipefail
-          test -n "$CORE_TAG$TUI_TAG"
+          # Never publish half of a lockstep release. Recover a partial release
+          # manually after checking both package versions and GitHub Releases.
+          test -n "$CORE_TAG"
+          test -n "$TUI_TAG"
           for tag in "$CORE_TAG" "$TUI_TAG"; do
             if [ -n "$tag" ]; then
               gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"

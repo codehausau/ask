@@ -68,8 +68,9 @@ jobs:
             exit 1
           fi
           core_version=$(node -p "require('./packages/ask/package.json').version")
-          if [ "$core_version" != "$version" ]; then
-            echo "ask $core_version and ask-tui $version must be released at the same version" >&2
+          tui_version=$(node -p "require('./packages/ask-tui/package.json').version")
+          if [ "$core_version" != "$tui_version" ]; then
+            echo "ask $core_version and ask-tui $tui_version must be released at the same version" >&2
             exit 1
           fi
           {
