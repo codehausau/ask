@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2](https://github.com/codehausau/ask/compare/v0.4.1...v0.4.2) (2026-12-17)
+
+
+### Miscellaneous Chores
+
+* **ask:** Synchronize ask versions
+
 ## [0.4.1](https://github.com/codehausau/ask/compare/v0.4.0...v0.4.1) (2026-12-07)
 
 

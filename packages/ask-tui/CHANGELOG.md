@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.2](https://github.com/codehausau/ask/compare/ask-tui-v0.4.1...ask-tui-v0.4.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* **tui:** keep carriage returns exact and visible in edit panels ([18f4543](https://github.com/codehausau/ask/commit/18f4543f42d6d16aed19d2041333fe0823bb6596))
+* **tui:** preserve mixed line endings and explain SEARCH failures ([0ce4cc2](https://github.com/codehausau/ask/commit/0ce4cc2384e71e15911c5639437c8c386b199870))
+
 ## [0.4.1](https://github.com/codehausau/ask/compare/ask-tui-v0.4.0...ask-tui-v0.4.1) (2026-12-07)
 
 
